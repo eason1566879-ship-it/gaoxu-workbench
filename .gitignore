@@ -1,0 +1,32 @@
+# This directory also holds live workspaces, credentials, screenshots and backups.
+# Keep the public source tree opt-in.
+/*
+!/.gitignore
+!/README.md
+!/*.py
+!/requirements.txt
+!/requirements-lock.txt
+!/Start-Current-Workbench.cmd
+!/Start-Workbench.cmd
+!/启动工作台.cmd
+!/desktop-launcher.bat
+!/使用说明.txt
+!/卡审案例导入模板.csv
+!/static/
+/static/*
+!/static/*.js
+!/static/*.css
+!/static/index.html
+!/static/favicon.svg
+!/tests/
+/tests/*
+!/tests/test_*.py
+!/tests/test_*.cjs
+!/tests/review_test_helpers.py
+!/.runtime/
+/.runtime/*
+!/.runtime/brief-ocr/
+/.runtime/brief-ocr/*
+!/.runtime/brief-ocr/chi_sim.traineddata
+!/.runtime/brief-ocr/eng.traineddata
+!/.runtime/brief-ocr/LICENSE

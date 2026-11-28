@@ -1,0 +1,170 @@
+/* Shared materials for the manuscript workspace. */
+:root {
+  --masthead-height: 52px;
+  --rail-width: 228px;
+  --surface: var(--paper);
+  --accent: var(--green);
+  --radius: 10px;
+  --studio-gutter: clamp(22px, 3.2vw, 48px);
+}
+:root[data-theme="green"] {
+  --bg: #fcfbf8;
+  --paper: #fffefb;
+  --sidebar: #f0f2eb;
+  --ink: #202a24;
+  --muted: #606d62;
+  --green: #254e3b;
+  --light: #e6ede1;
+  --lime: #dce7d5;
+  --line: #dce1d8;
+  --orange: #986026;
+  --red: #a2443b;
+  --theme-paper: var(--paper);
+  --theme-text: var(--ink);
+  --theme-muted: var(--muted);
+  --theme-subtle: #687469;
+  --theme-strong: #1c412f;
+  --theme-soft: #f4f6f0;
+  --theme-selected: #dce7d5;
+  --theme-fill: #7c967d;
+  --theme-border: var(--line);
+  --theme-focus: #487658;
+  --theme-on-strong: #fff;
+  --theme-danger: var(--red);
+  --theme-danger-bg: #fbede9;
+  --theme-info: #455e81;
+  --theme-info-bg: #eaf0f6;
+  --theme-warning: var(--orange);
+  --theme-warning-bg: #f7efdc;
+  --theme-overlay: #1828205c;
+  --theme-shadow: #19261b19;
+  --shadow: 0 6px 22px -14px #182b1b24;
+}
+body {
+  font-family: Inter, "Microsoft YaHei UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+  letter-spacing: 0;
+  accent-color: var(--green);
+}
+:where(button, a, summary, input, textarea, select):focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 3px;
+}
+.studio-shell {
+  display: grid;
+  grid-template: var(--masthead-height) minmax(0, 1fr) / var(--rail-width) minmax(0, 1fr);
+  grid-template-areas: "head head" "rail page";
+  min-height: 100dvh;
+  align-items: start;
+}
+.studio-masthead {
+  grid-area: head;
+  height: var(--masthead-height);
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  padding: 0 25px;
+  background: var(--paper);
+  border-bottom: 1px solid var(--line);
+}
+.studio-identity, .studio-masthead .brand, .studio-masthead .top-right {
+  display: flex;
+  align-items: center;
+}
+.studio-identity { gap: 18px; min-width: 0 }
+.studio-masthead .brand { padding: 0; gap: 10px; flex: none }
+.studio-masthead .brand strong { color: var(--ink); font-size: 23px; letter-spacing: -.06em; line-height: 1; font-weight: 680 }
+.studio-masthead .brand img { width: 33px; height: 33px }
+.studio-context {
+  min-width: 0;
+  padding-inline-start: 19px;
+  border-inline-start: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.studio-context a:hover { color: var(--ink); text-decoration: underline }
+.studio-masthead .top-right { gap: 8px }
+.studio-masthead .icon-button, .studio-masthead .theme-trigger {
+  width: 36px; height: 36px; border: 0; border-radius: 8px; background: transparent; color: var(--muted);
+}
+.studio-masthead .icon-button:hover, .studio-masthead .theme-trigger:hover { background: var(--theme-soft) }
+.studio-masthead .studio-help { display: inline-grid }
+.studio-masthead .studio-help .icon { width: 18px; height: 18px }
+.studio-masthead .mobile-toggle { display: inline-grid; flex: none }
+.studio-shell .main { grid-area: page; min-width: 0; width: 100% }
+.studio-shell .content { margin-inline: auto; max-width: 1430px; padding: 28px var(--studio-gutter) 40px }
+.studio-shell .sidebar {
+  grid-area: rail; align-self: start; position: sticky; top: var(--masthead-height);
+  height: calc(100dvh - var(--masthead-height)); padding: 14px 9px 10px;
+  background: var(--sidebar); border-right: 1px solid var(--line);
+}
+.studio-shell .sidebar .nav-item { font-size: 13px; min-height: 36px; color: var(--ink); padding: 7px 9px; gap: 8px; border-radius: 6px }
+.studio-shell .sidebar .nav-item.active { color: var(--ink); background: var(--theme-selected) }
+.studio-shell .sidebar .project-nav-heading { padding: 0 1px 0 9px; margin: 17px 0 4px }
+.studio-shell .sidebar .nav-label { display: inline-flex; align-items: center; gap: 4px; padding: 3px 0; font-size: 12px; letter-spacing: .03em; color: var(--muted); font-weight: 600 }
+.studio-shell .sidebar .nav-label .icon { width: 12px; height: 12px }
+.studio-shell .sidebar .nav-label:hover, .studio-shell .sidebar .nav-label[aria-current] { color: var(--ink); text-decoration: underline }
+.studio-shell .project-nav-link { gap: 7px; padding: 7px 0 7px 9px; font-size: 13px; color: var(--ink) }
+.studio-shell .project-nav-link .icon { width: 16px; height: 16px; color: var(--muted) }
+.studio-shell .project-nav-group { margin: 2px 0 }
+.studio-shell .project-disclosure { order: 1; flex-basis: 26px; width: 26px; height: 33px; color: var(--muted) }
+.studio-shell .project-nav-count { display: none }
+.studio-shell .project-script-link { font-size: 12px; padding-block: 6px }
+.studio-shell .project-script-list { margin-left: 16px; padding-left: 4px }
+.studio-shell[data-page="script"] .project-nav-row.current-project:not(:hover) { background: transparent; font-weight: 500 }
+.studio-shell .management-nav { margin: auto 0 0; padding-top: 9px }
+.studio-shell .management-nav nav .nav-item { min-height: 35px; padding: 5px 12px; font-size: 13px }
+.studio-shell .management-nav summary { color: var(--muted) }
+.studio-shell .page-heading { align-items: center; margin-bottom: 26px; gap: 16px }
+.studio-shell h1 { font-size: 23px; line-height: 1.38; font-weight: 600; letter-spacing: -.02em }
+.studio-shell .page-heading p { font-size: 14px; line-height: 1.65; margin-top: 8px }
+.studio-shell .panel { border-radius: var(--radius); box-shadow: none }
+.studio-shell .panel-head h2 { font-size: 17px }
+.btn, .studio-shell .tab { font-size: 13px }
+.btn { border-radius: 7px; min-height: 36px }
+.btn.primary { font-weight: 600 }
+.modal { border: 1px solid var(--line); border-radius: 14px; background: var(--paper); box-shadow: 0 20px 80px -24px var(--theme-shadow) }
+.modal-head { background: var(--paper); border-bottom: 1px solid var(--line) }
+.modal-head h2 { font-size: 17px; letter-spacing: -.015em }
+.modal-foot { background: var(--theme-soft) }
+.modal-foot .actions { margin-left: auto }
+.modal :is(input, textarea, select) { accent-color: var(--green) }
+.studio-shell.sidebar-collapsed {
+  grid-template-columns: minmax(0,1fr);
+  grid-template-areas: "head" "page";
+}
+.studio-shell.sidebar-collapsed .sidebar { display: none }
+@media (max-width: 900px) and (min-width: 701px) {
+  .studio-shell { --rail-width: 190px; --studio-gutter: 22px }
+  .studio-shell .sidebar { padding-inline: 8px }
+}
+@media (max-width: 700px) {
+  :root { --masthead-height: 54px; --studio-gutter: 17px }
+  html { scrollbar-gutter: auto }
+  .studio-shell { grid-template-columns: minmax(0,1fr); grid-template-areas: "head" "page" }
+  .studio-masthead { padding-inline: 12px }
+  .studio-identity { gap: 7px }
+  .studio-masthead .brand img { width: 27px; height: 27px }
+  .studio-masthead .brand { gap: 6px }
+  .studio-masthead .brand strong { font-size: 20px }
+  .studio-context { margin-left: 4px; padding-left: 10px; font-size: 12px }
+  .studio-masthead .top-right { gap: 0 }
+  .studio-shell .content { padding: 24px var(--studio-gutter) 36px }
+  .studio-shell .sidebar {
+    position: fixed; z-index: 9; top: 0; height: 100dvh; width: min(280px, 85vw); padding: 16px 12px;
+  }
+  .studio-shell .sidebar .mobile-close { flex-shrink: 0; margin-bottom: 8px }
+  .studio-shell.mobile-open>.nav-scrim { background: var(--theme-overlay) }
+  .studio-shell .page-heading { align-items: flex-start; gap: 10px }
+  .studio-shell .page-heading .actions .btn { font-size: 12px }
+}
+@media (prefers-reduced-motion: reduce) {
+  .studio-shell .sidebar, .studio-shell .icon { transition: none }
+}
+
+.project-manage-trigger{background:transparent;border:0;color:var(--muted);border-radius:5px;font-size:19px;cursor:pointer;flex:0 0 27px;line-height:28px;padding:0}
+.project-manage-trigger:hover,.project-manage-trigger:focus-visible{background:var(--panel);color:var(--ink)}
+.inactive-project{display:flex;align-items:center;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)}

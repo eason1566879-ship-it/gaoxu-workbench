@@ -1,0 +1,6 @@
+Pillow>=10.0
+openai-agents==0.24.0
+openai==3.50.0
+httpx2==2.16.0
+pypdfium2==5.15.2
+tesserocr==2.13.0
