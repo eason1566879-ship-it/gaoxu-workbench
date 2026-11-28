@@ -3,6 +3,13 @@
 /*
 !/.gitignore
 !/README.md
+!/docs/
+/docs/*
+!/docs/readme/
+/docs/readme/*
+!/docs/readme/inbox.png
+!/docs/readme/manuscript.png
+!/docs/readme/versions.png
 !/*.py
 !/requirements.txt
 !/requirements-lock.txt
