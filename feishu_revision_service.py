@@ -1,12 +1,13 @@
-"""Preview and commit the same, revision-bound batch of inline manuscript changes."""
+"""Preview and commit clean manuscript changes against a Feishu document revision."""
 from collections import defaultdict
 from copy import deepcopy
 from hashlib import sha256
 import json
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from domain import Conflict, ValidationError
+from domain import Conflict, ValidationError, now
 from feishu import AnnotationRejected
+from feishu_revision_diff import DOCX_RED_TEXT
 
 
 def _json(value):
@@ -35,6 +36,8 @@ def _canonical(elements):
         run = dict(element['text_run'])
         text = run.pop('content', '')
         style = {k:v for k,v in (run.pop('text_element_style', {}) or {}).items() if v}
+        if not text and not style and not run:
+            continue
         key = _json([run,style])
         if result and result[-1][0] == key:
             result[-1][1] += text
@@ -45,6 +48,11 @@ def _canonical(elements):
 
 def _same(a,b):
     return _canonical(a) == _canonical(b)
+
+
+def _matches_block(block, field, parent, elements):
+    return (_field(block) == field and block.get('parent_id') == parent
+            and _same(block[field]['elements'],elements))
 
 
 def _unmark_legacy(elements, marks):
@@ -100,7 +108,7 @@ def confirmed_revision_blocks(store, script_id):
     """Only use receipts for blocks this manuscript actually wrote to Feishu."""
     with store.db() as c:
         records = c.execute('''SELECT document_id,blocks_json FROM feishu_revision_writes
-            WHERE script_id=? AND run_id IS NOT NULL AND pending IS NULL ORDER BY run_order''', (script_id,))
+            WHERE script_id=? AND run_id IS NOT NULL AND pending IS NULL ORDER BY run_order,rowid''', (script_id,))
         by_document = {}
         for document, blocks in records:
             by_document.setdefault(document, {}).update(json.loads(blocks))
@@ -119,7 +127,7 @@ def _accepted_text(receipt):
         if style.get('strikethrough'):
             continue
         value = run['content']
-        if style.get('text_color') == 1 and value.startswith('（') and value.endswith('）'):
+        if style.get('text_color') == DOCX_RED_TEXT and value.startswith('（') and value.endswith('）'):
             value = value[1:-1]
         parts.append(value)
     return ''.join(parts)
@@ -128,6 +136,8 @@ def _accepted_text(receipt):
 def clean_read_revisions(body, receipts, observed):
     result = body
     for key, receipt in receipts.items():
+        if receipt.get('clean'):
+            continue
         marked = _plain(receipt['after'])
         if not marked or marked not in body:
             continue
@@ -154,8 +164,7 @@ def _virtual_source(blocks, body, prior, marks, version_id):
         elements = block[field]['elements']
         if key in prior:
             state = prior[key]
-            if (field != state['field'] or block.get('parent_id') != state['parent']
-                    or not _same(elements,state['after'])):
+            if not _matches_block(block,state['field'],state['parent'],state['after']):
                 raise Conflict('之前修订的段落已在飞书中改动，请核对原稿后再写回。')
             original = state['base']
         else:
@@ -179,43 +188,58 @@ def _virtual_source(blocks, body, prior, marks, version_id):
 
 
 def _plan(document, blocks, body, draft, prior, marks, version_id):
-    from feishu_revision_diff import plan_revisions
-    virtual, body, restored, snapshot_texts = _virtual_source(blocks,body,prior,marks,version_id)
-    plan = plan_revisions(document,virtual,draft['article'],draft['text'],body)
+    from feishu_revision_diff import _diff, _publication_field, _render, plan_revisions
+    virtual, baseline, restored, snapshot_texts = _virtual_source(blocks,body,prior,marks,version_id)
+    plan = plan_revisions(document,virtual,draft['article'],draft['text'],baseline,red_insertions=True)
+    live_alignment = False
+    if plan['mode'] == 'blocked' and prior and all(state.get('clean') for state in prior.values()) and restored.keys() <= prior.keys():
+        # A refreshed document may have lost a whole paragraph, so its old text
+        # cannot always be reconstructed from the raw text. Align to live text.
+        current = plan_revisions(document,blocks,draft['article'],draft['text'],body,red_insertions=True)
+        retained = {key for key, state in prior.items() if any(
+            line.strip() and _publication_field(line.strip()) != ('话题','')
+            for line in _plain(state['after']).splitlines())}
+        if current['mode'] != 'blocked' and retained <= set(current['covered']):
+            plan, virtual, restored, snapshot_texts = current, blocks, {}, {}
+            live_alignment = True
     if plan['mode'] == 'blocked':
         raise Conflict(plan['reason'])
-    requested = {r['block_id']:r['update_text_elements']['elements'] for r in plan['requests']}
+    requested = dict(plan['accepted'])
     covered = set(plan['covered'])
-    if not prior.keys() <= covered:
+    if not live_alignment and not prior.keys() <= covered:
         raise Conflict('本次原稿范围与已有修订不一致，请核对篇目后再写回。')
     for key,base in restored.items():
         if key in covered and key not in requested:
             requested[key] = base
-    changes, writes, expected = {}, [], {}
+    changes = dict(prior) if live_alignment else {}
+    writes, expected, parts = [], {}, []
     for key,after in requested.items():
         b = blocks[key]
         field = _field(b)
         live = b[field]['elements']
         base = virtual[key][field]['elements']
+        if not live_alignment and prior.get(key, {}).get('clean'):
+            # Alignment uses the original baseline. Apply the validated text to
+            # the live runs so unchanged wording keeps its existing color.
+            live_text, new_text = _plain(live), _plain(after)
+            after = (_render(live,[(0,live_text,new_text)],red_insertions=True)[2]
+                     if live_text != new_text else live)
+        after = after or [dict(text_run=dict(content=''))]
         if not _same(after,base) or key in snapshot_texts:
-            clean = plan['accepted'].get(key, base)
-            changes[key] = dict(field=field,parent=b.get('parent_id'),base=base,after=after,accepted_text=_plain(clean))
+            changes[key] = dict(field=field,parent=b.get('parent_id'),base=base,after=after,accepted_text=_plain(after),clean=True)
             if key in snapshot_texts:
                 changes[key].update(snapshot_version=version_id,snapshot_text=snapshot_texts[key])
         if not _same(after,live):
             writes.append(dict(block_id=key,update_text_elements=dict(elements=after)))
             expected[key] = dict(field=field,parent=b.get('parent_id'),elements=after)
-    # Limits of Feishu Docx PATCH /blocks/batch_update (UTF-16 units include markup).
+            before = _accepted_text(prior[key]) if key in prior else _plain(live)
+            row = dict(parts=[dict(kind='keep' if kind=='equal' else kind,text=text) for kind,text in _diff(before,_plain(after))])
+            if before == _plain(after):
+                row['label'] = '清除上次写回的标记'
+            parts.append(row)
+    # Limits of Feishu Docx PATCH /blocks/batch_update (UTF-16 units).
     if len(writes) > 200 or any(len(_plain(v['elements']).encode('utf-16-le')) > 200000 for v in expected.values()):
         raise Conflict('这篇稿件的修订超出飞书单次写入容量，可选择独立建议稿。')
-    rows = {r['block_id']:r['segments'] for r in plan['rows']}
-    parts = []
-    for key in expected:
-        segments = rows.get(key) or [dict(kind='equal',text=_plain(expected[key]['elements']))]
-        row = dict(parts=[dict(kind='keep' if p['kind']=='equal' else p['kind'],text=p['text']) for p in segments])
-        if key not in rows:
-            row['label'] = '恢复原文，移除上次标记'
-        parts.append(row)
     return parts,writes,changes,expected,plan.get('notice','')
 
 
@@ -223,10 +247,18 @@ def _read(c, document, scope):
     return c.execute('SELECT * FROM feishu_revision_writes WHERE document_id=? AND scope=?',(document,scope)).fetchone()
 
 
-def _finish(c, document, scope, pending, op):
-    return c.execute('''UPDATE feishu_revision_writes SET run_id=?,run_order=?,draft_text=?,blocks_json=?,pending=NULL
+def _finish(c, document, scope, pending, op, received=None):
+    updated = c.execute('''UPDATE feishu_revision_writes SET run_id=?,run_order=?,draft_text=?,blocks_json=?,pending=NULL
               WHERE document_id=? AND scope=? AND pending=?''',
               (op['run_id'],op['order'],op['text'],_json(op['changes']),document,scope,pending)).rowcount
+    if updated and 'receipt_changes' in op:
+        c.execute('''INSERT INTO feishu_revision_history
+            (id,document_id,scope,script_id,run_id,version_id,before_revision,after_revision,created_at,changes_json)
+            SELECT ?,document_id,scope,script_id,run_id,?,?,?,?,? FROM feishu_revision_writes
+            WHERE document_id=? AND scope=?''',
+            (op['attempt'],op.get('version_id'),op['revision'],received,now() if received is not None else None,
+             _json(op['receipt_changes']),document,scope))
+    return updated
 
 
 def _release(c, document, scope, pending):
@@ -242,32 +274,39 @@ def _settle(store, document, scope, record, revision, blocks):
     with store.db(True) as c:
         if revision == op['revision']:
             _release(c,document,scope,pending)
-        elif revision > op['revision'] and all(k in blocks and _field(blocks[k]) == v['field']
-                and blocks[k].get('parent_id') == v['parent']
-                and _same(blocks[k][v['field']]['elements'],v['elements']) for k,v in op['expected'].items()):
+        elif revision > op['revision'] and all(_matches_block(blocks.get(k),v['field'],v['parent'],v['elements'])
+                                               for k,v in op['expected'].items()):
             _finish(c,document,scope,pending,op)
         return _read(c,document,scope)
 
 
 def revision_write(store, reader, document, revision, token, blocks, body, draft, data, check_current, apply=False, *,
-                   previous=None, version_id=None):
-    if not draft:
+                   previous=None, version_id=None, source_read_id=None, comment_edits=None, comment_paragraphs=None, manual_pairs=None):
+    partial = comment_edits is not None
+    manual = manual_pairs is not None
+    if not draft and not partial and not manual:
         if apply:
-            raise ValidationError('这条回复没有完整定稿，请从定稿回复打开修订预览。')
+            raise ValidationError('这条回复暂无可直接写回的正文，请从有完整改稿的回复打开预览。')
         return None
     script_id,run_id = data['script_id'],data['run_id']
-    scope = 'document' if draft['article'] is None else f"article:{draft['article']}"
+    if manual:
+        scope = f'manual:{run_id}:{_digest(_json(manual_pairs))}'
+    elif partial:
+        scope = f'comments:{run_id}'
+    else:
+        scope = 'document' if draft['article'] is None else f"article:{draft['article']}"
     if apply and (data.get('confirmed') is not True or type(data.get('revision_id')) is not int
                   or not isinstance(data.get('plan_id'),str)):
-        raise ValidationError('请先预览定稿的修订，再确认写回。')
+        raise ValidationError('请先预览改动，再确认写回。')
     with store.db() as c:
         record = _read(c,document,scope)
         order = c.execute('SELECT rowid FROM runs WHERE id=?',(run_id,)).fetchone()[0]
         marks = defaultdict(list)
-        for row in c.execute("""SELECT a.* FROM feishu_annotations a JOIN runs r ON a.run_id=r.id
+        for row in (() if partial or manual else c.execute("""SELECT a.* FROM feishu_annotations a JOIN runs r ON a.run_id=r.id
             WHERE a.document_id=? AND r.script_id=? AND a.state='written' AND a.item_id NOT LIKE 'insert:%'""",
-            (document,script_id)):
+            (document,script_id))):
             marks[row['block_id']].append(row)
+    prior = {}
     try:
         if record and record['script_id'] != script_id:
             raise Conflict('该篇原文已有另一份稿件的修订记录，请从对应稿件打开。')
@@ -276,7 +315,7 @@ def revision_write(store, reader, document, revision, token, blocks, body, draft
             if record and record['pending']:
                 raise Conflict('上次修订的回执尚未核实，请在飞书核对后重新预览。')
         if record and record['run_order'] is not None and order < record['run_order']:
-            raise Conflict('已有更新的定稿写回了这篇原文，请从最新回复继续。')
+            raise Conflict('已有更新的改稿写回了这篇原文，请从最新回复继续。')
         if previous and previous.get('origin') == 'revision':
             same_source = (record and record['script_id'] == script_id and document == previous.get('document_id')
                            and draft['article'] == previous.get('article'))
@@ -284,22 +323,91 @@ def revision_write(store, reader, document, revision, token, blocks, body, draft
             if not same_reply and not (same_source and record['draft_text'] == previous.get('text')):
                 raise Conflict('上次确认的修订与当前飞书文档不一致，请重新核对来源。')
         prior = json.loads(record['blocks_json']) if record else {}
-        paragraphs,requests,changes,expected,notice = _plan(document,blocks,body,draft,prior,marks,version_id)
+        if prior and not (manual or partial):
+            # A correction made through this workbench can advance the checked
+            # baseline. An external edit still has to pass the live block guard.
+            with store.db() as c:
+                later = c.execute("""SELECT blocks_json FROM feishu_revision_writes
+                    WHERE document_id=? AND script_id=? AND pending IS NULL AND run_order>=?
+                      AND (scope LIKE 'manual:%' OR scope LIKE 'comments:%') ORDER BY run_order,rowid""",
+                    (document,script_id,record['run_order'] or 0)).fetchall()
+            for row in later:
+                for key, update in json.loads(row['blocks_json']).items():
+                    state = prior.get(key)
+                    if (state and state.get('clean') and update.get('clean') and state['field']==update['field']
+                            and state['parent']==update['parent'] and _same(state['after'],update['base'])):
+                        prior[key] = dict(state, after=update['after'], accepted_text=_plain(update['after']))
+        if manual:
+            from feishu_comment_writeback import manual_replacements, plan_comment_replacements
+            if prior:
+                if any(key not in blocks or _field(blocks[key]) != entry['field']
+                       or blocks[key].get('parent_id') != entry['parent']
+                       or not _same(blocks[key][entry['field']]['elements'], entry['after'])
+                       for key, entry in prior.items()):
+                    raise Conflict('这段已写回的飞书正文后来有变化，请以当前文字重新预览。')
+                paragraphs, requests, changes, expected, notice = [], [], prior, {}, '这批修改已写回。'
+            else:
+                edits = manual_replacements(comment_paragraphs, manual_pairs)
+                paragraphs, requests, changes, expected, notice = plan_comment_replacements(blocks, comment_paragraphs, edits)
+                notice = f'已在当前飞书正文定位 {len(edits)} 处替换。'
+        elif partial:
+            from feishu_comment_writeback import plan_comment_replacements
+            if not prior:
+                with store.db() as c:
+                    check_current(c)
+            if prior and record['draft_text']:
+                comment_edits = json.loads(record['draft_text'])
+            if prior and all(_matches_block(blocks.get(key),entry['field'],entry['parent'],entry['after'])
+                             for key,entry in prior.items()):
+                paragraphs, requests, changes, expected = [], [], prior, {}
+                notice = '本轮局部修改已写回，替换文案已是红字。'
+            else:
+                paragraphs,requests,changes,expected,notice = plan_comment_replacements(
+                    blocks,comment_paragraphs,comment_edits,receipts=prior or None)
+                changes = {**prior, **changes}
+        else:
+            # An adopted read can establish a new baseline after someone edited
+            # or replaced the old blocks. The planner still has to match the live manuscript
+            # to this run's captured text before a new plan can be offered.
+            rebased = False
+            if (prior and source_read_id and not previous and record['run_order'] is not None and order > record['run_order']
+                    and any(not _matches_block(blocks.get(key),state['field'],state['parent'],state['after'])
+                            for key,state in prior.items())):
+                with store.db() as c:
+                    rebased = bool(c.execute("""SELECT 1 FROM review_adoptions a JOIN review_reads r ON r.id=a.read_id
+                        JOIN runs old ON old.id=? AND old.script_id=r.script_id
+                        WHERE a.read_id=? AND a.version_id=? AND r.script_id=? AND r.created_at>old.finished_at""",
+                        (record['run_id'],source_read_id,version_id,script_id)).fetchone())
+            paragraphs,requests,changes,expected,notice = _plan(
+                document,blocks,body,draft,{} if rebased else prior,{} if rebased else marks,version_id)
+            if rebased:
+                notice = '已按最近采用的飞书原稿重新定位。'+notice
     except Conflict as exc:
         if apply:
             raise
-        return dict(mode='blocked',reason=str(exc),paragraphs=[],count=0)
+        return dict(mode='blocked',reason=str(exc),paragraphs=[],count=0,format_only=bool(partial and prior))
     plan_id = _digest(_json([document,scope,revision,script_id,run_id,requests]))
     if not apply:
-        return dict(mode='ready' if requests else 'unchanged',paragraphs=paragraphs,count=len(requests),plan_id=plan_id,notice=notice)
+        return dict(mode='ready' if requests else 'unchanged',paragraphs=paragraphs,count=len(paragraphs),plan_id=plan_id,
+                    notice=notice,writes_clean=True,writes_red=True,format_only=bool(partial and prior))
     if not requests and record and record['run_id'] == run_id:
         return dict(written=0,already=1)
     if data['revision_id'] != revision or data['plan_id'] != plan_id:
         raise Conflict('飞书原稿或修订内容已变化，请重新预览。')
     if not requests:
         return dict(written=0,already=1)
-    op = dict(run_id=run_id,order=order,text=draft['text'],changes=changes,expected=expected,
-              revision=revision,attempt=uuid4().hex)
+    receipt_changes = []
+    for key, target in expected.items():
+        before = _plain(blocks[key][target['field']]['elements'])
+        after = _plain(target['elements'])
+        if before != after:
+            receipt_changes.append(dict(before=before,after=after))
+    # The comments scope keeps the confirmed replacement plan, including edits
+    # typed in the preview. Reopening can verify or recolor that exact text.
+    applied_text = _json(comment_edits) if partial else '' if manual else draft['text']
+    op = dict(run_id=run_id,order=order,text=applied_text,changes=changes,expected=expected,
+              revision=revision,attempt=uuid4().hex,version_id=version_id,
+              receipt_changes=dict(block_count=len(expected),paragraphs=receipt_changes))
     pending = _json(op)
     with store.db(True) as c:
         check_current(c)
@@ -321,7 +429,7 @@ def revision_write(store, reader, document, revision, token, blocks, body, draft
             received = reader.write_annotations(document,revision,str(uuid5(NAMESPACE_URL,plan_id)),requests,token)
             if type(received) is not int or received <= revision:
                 raise Conflict('未取得完整的飞书修订回执，请重新预览。')
-            _finish(c,document,scope,pending,op)
+            _finish(c,document,scope,pending,op,received)
     except AnnotationRejected:
         with store.db(True) as c:
             _release(c,document,scope,pending)

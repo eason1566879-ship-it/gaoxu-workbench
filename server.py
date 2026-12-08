@@ -51,10 +51,10 @@ class Handler(BaseHTTPRequestHandler):
         category = path[2] if len(path) > 2 and path[1] == 'api' and path[2] in categories else 'other'
         print(json.dumps(dict(time=now(), reference=reference, method=self.command, operation=category,
                               error=type(error).__name__, sqlite=code)), file=sys.stderr, flush=True)
-        message = '请检查工作区和 Windows 临时目录的可用空间及读写权限。' if code in (
+        message = '请检查工作区和系统临时目录的可用空间及读写权限。' if code in (
             'SQLITE_CANTOPEN', 'SQLITE_FULL', 'SQLITE_READONLY') else ''
-        self.send({'error': f'操作未完成。{message} 诊断编号 {reference}。桌面版日志位于 '
-                            r'%LOCALAPPDATA%\Gaoxu\CreatorWorkbench\logs\workbench-startup.log'}, 500)
+        from launch_workbench import LOG
+        self.send({'error': f'操作未完成。{message} 诊断编号 {reference}。桌面版日志位于 {LOG}'}, 500)
 
     def send(self, data, status=200, mime='application/json; charset=utf-8', filename=None):
         if not isinstance(data, bytes):
@@ -445,7 +445,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ('/api/review/chat', '/api/runs'):
             dialogue = path == '/api/review/chat'
             config=self.server.settings.checked_chat_runtime(d)
-            model_override=({k:config[k] for k in ('base_url','model','vision_enabled','context_window')}
+            model_override=({k:config[k] for k in ('base_url','model','vision_enabled','context_window',
+                                                 'context_capacity','reasoning_effort')
+                             if k in config and (k not in ('context_capacity','reasoning_effort') or k in d['model_override'])}
                             if d.get('model_override') is not None else None)
             if model_override is not None and 'provider_id' in d['model_override']:
                 model_override['provider_id']=config['provider_id']
@@ -454,7 +456,8 @@ class Handler(BaseHTTPRequestHandler):
                                  base_version_id=required(d.get('base_version_id'),'稿件版本') if dialogue else d.get('base_version_id'),
                                  request_id=d.get('request_id'),full_review=dialogue and d.get('full_review') is True,model_override=model_override,
                                  chat_image_ids=d.get('chat_image_ids'), vision_enabled=config.get('vision_enabled',False),
-                                 use_history=d.get('use_history',dialogue),use_project_memory=d.get('use_project_memory',True))
+                                 use_history=d.get('use_history',dialogue),use_project_memory=d.get('use_project_memory',True),
+                                 feishu_comment_selection=d.get('feishu_comment_selection'))
             if not run.get('replayed'):
                 self.server.agent.submit(run['id'],config)
             return run

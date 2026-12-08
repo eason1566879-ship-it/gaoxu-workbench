@@ -6,7 +6,7 @@ from xml.sax.saxutils import escape
 
 from domain import Conflict, ReviewItemConflict, ValidationError, now, required, rows, uid
 from content_forms import same_content_form
-from review_verdicts import dialogue_answer_request
+from review_verdicts import dialogue_answer_request, dialogue_rewrite
 
 
 REVIEW_INPUT_FIELDS = (('project', 'brief'), ('creator', 'notes'), ('creator', 'platform'), ('content_form', 'brief'), ('project', 'brief_file_id'))
@@ -19,6 +19,7 @@ DIALOGUE_CONTEXT_FIELDS = """'instruction',json_extract(snapshot,'$.instruction'
     'dialogue',json_extract(snapshot,'$.dialogue'),'full_review',json_extract(snapshot,'$.full_review'),
     'feedback_round_id',json_extract(snapshot,'$.feedback_round.id'),
     'suggestion_followup',json_type(snapshot,'$.suggestion_followup')='object',
+    'selected_feishu_comments',json_extract(snapshot,'$.review_workflow.selected_feishu_comments'),
     'context_erased',coalesce(json_extract(snapshot,'$.context_erased'),0),
     'legacy_private_reply',json_extract(snapshot,'$.legacy_private_reply')"""
 
@@ -191,6 +192,7 @@ class HandoffMixin:
         return message['content'], items
 
     def review_queue(self, c, script):
+        script_id = script['id']
         active = c.execute("SELECT id FROM runs WHERE script_id=? AND status IN ('queued','running') LIMIT 1", (script['id'],)).fetchone()
         opinion = c.execute('SELECT * FROM review_opinions WHERE script_id=? ORDER BY revision DESC LIMIT 1', (script['id'],)).fetchone()
         stage = self._review_stage(c, script['id'])
@@ -226,8 +228,26 @@ class HandoffMixin:
             code = 'waiting' if c.execute('SELECT 1 FROM review_sent WHERE opinion_id=?', (opinion['id'],)).fetchone() else 'handoff'
         if script['status']=='approved': code='approved'
         if active: code='reviewing'
+        written = c.execute("""SELECT MAX(r.rowid) FROM runs r WHERE r.script_id=:id AND r.id IN (
+            SELECT run_id FROM feishu_revision_writes WHERE script_id=:id AND pending IS NULL AND run_id IS NOT NULL
+            UNION SELECT run_id FROM feishu_suggestion_sections WHERE script_id=:id AND pending IS NULL AND body_id IS NOT NULL
+            UNION SELECT run_id FROM feishu_sheet_writes WHERE completed=1)""", {'id':script_id}).fetchone()[0]
+        source = self.current_source_read(c, script)
+        progress = 'written' if written else ''
+        if source and json.loads(source['source']).get('kind') == 'feishu':
+            candidates = c.execute(f"""SELECT r.mode,json_object({DIALOGUE_CONTEXT_FIELDS}) AS dialogue_context
+                FROM runs r WHERE r.script_id=? AND r.rowid>? AND r.status='completed'
+                  AND json_extract(snapshot,'$.dialogue')=1 AND json_extract(snapshot,'$.version.id')=?
+                  AND EXISTS(SELECT 1 FROM run_steps t WHERE t.run_id=r.id AND t.stage='审核对话')
+                ORDER BY r.rowid DESC LIMIT 20""", (script_id,written or 0,script['current_version_id']))
+            for candidate in candidates:
+                snapshot = json.loads(candidate['dialogue_context'])
+                if not (snapshot['context_erased'] or snapshot['legacy_private_reply']) and (
+                        snapshot['selected_feishu_comments'] or dialogue_rewrite(snapshot,candidate['mode'])):
+                    progress = 'preview'
+                    break
         return dict(code=code, label=LABELS[code], opinion_id=opinion['id'] if opinion else None,
-                    run_id=answer['id'] if answer else None)
+                    run_id=answer['id'] if answer else None, feishu_progress=progress)
 
     def mark_review_sent(self, script_id, opinion_id, base_version_id):
         with self.db(True) as c:

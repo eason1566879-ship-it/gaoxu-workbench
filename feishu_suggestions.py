@@ -207,8 +207,13 @@ def suggestion(store, reader, document, revision, token, blocks, sections, draft
         if apply:
             raise
         return dict(view,mode='blocked',reason=str(exc))
+    plan_id = _digest(json.dumps([document,scope,revision,script_id,run_id,mode,index,view],sort_keys=True,ensure_ascii=False))
     if not apply:
+        if 'edited_suggestion_text' in data:
+            view['plan_id'] = plan_id
         return dict(view,mode=mode)
+    if 'edited_suggestion_text' in data and data.get('plan_id') != plan_id and mode!='unchanged':
+        raise Conflict('建议稿文字或飞书版本已变化，请重新预览。')
     if mode == 'unchanged':
         if order > record['run_order']:
             if data['revision_id'] != revision:

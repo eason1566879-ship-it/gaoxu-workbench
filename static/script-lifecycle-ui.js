@@ -3,7 +3,10 @@
 const lifecycleScopes=new Map();
 const lifecycleClosed=s=>!!(s.archived_at||s.status==='approved');
 const lifecycleScopeKey=()=>route().page==='project'?'project/'+route().id:'overview';
-const lifecycleScope=()=>lifecycleScopes.get(lifecycleScopeKey())||'active';
+const lifecycleScope=()=>route().page==='manuscripts'
+ ?(route().id==='archived'?'archived':'active')
+ :(lifecycleScopes.get(lifecycleScopeKey())||'active');
+let archiveReturn='#manuscripts';
 function lifecycleSource(scripts){
  const scope=lifecycleScope();
  return scripts.filter(s=>scope==='archived'?lifecycleClosed(s):!lifecycleClosed(s));
@@ -12,7 +15,7 @@ function lifecycleScopeControl(){
  const archived=lifecycleScope()==='archived';
  const projectId=route().page==='project'?route().id:ui.projectFilter;
  if(!archived&&!S.scripts.some(s=>lifecycleClosed(s)&&(!projectId||projectId==='all'||s.project_id===projectId)))return '';
- return button(archived?'返回最近稿件':'查看归档','lifecycle-list-scope','ghost lifecycle-list-scope',`data-value="${archived?'active':'archived'}"`);
+ return button(archived?(route().page==='manuscripts'?'返回稿件列表':'返回最近稿件'):'查看归档','lifecycle-list-scope','ghost lifecycle-list-scope',`data-value="${archived?'active':'archived'}"`);
 }
 function lifecycleActions(script){
  const busy=(S.runs||[]).some(r=>r.script_id===script.id&&['queued','running'].includes(r.status));
@@ -144,6 +147,14 @@ document.addEventListener('click',async e=>{
  const scope=e.target.closest('[data-action="lifecycle-list-scope"]');
  if(scope){
   e.preventDefault();e.stopImmediatePropagation();
+  if(route().page==='manuscripts'){
+   if(scope.dataset.value==='archived'){
+    archiveReturn=location.hash;
+    listViews.set('#manuscripts/archived',{projectFilter:ui.projectFilter,search:ui.search});
+    navigate('#manuscripts/archived');
+   }else navigate(archiveReturn);
+   return;
+  }
   lifecycleScopes.set(lifecycleScopeKey(),scope.dataset.value);await render();
   $('[data-action="lifecycle-list-scope"]')?.focus({preventScroll:true});return;
  }

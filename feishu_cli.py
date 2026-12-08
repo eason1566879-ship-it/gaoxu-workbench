@@ -32,7 +32,8 @@ class CredentialStoreError(ValidationError):
     code='credential_store_unavailable'
 
     def __init__(self):
-        super().__init__(STORAGE_ERROR)
+        super().__init__(STORAGE_ERROR if os.name == 'nt' else
+            '飞书连接器暂时无法访问本机钥匙串，请解锁后回来检查连接。已有飞书应用可以继续使用。')
 
 
 def official_url(url):

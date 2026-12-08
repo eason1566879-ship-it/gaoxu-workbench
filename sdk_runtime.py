@@ -17,6 +17,7 @@ from agents import Agent, Runner, RunConfig, ModelSettings, OpenAIChatCompletion
 from agents.exceptions import ModelBehaviorError, MaxTurnsExceeded
 from agents.run_config import ModelInputData
 from domain import ValidationError
+from run_control import ReviewStopped, interruptible_review
 
 set_tracing_disabled(True)
 MAX_INPUT_BYTES = 180_000
@@ -123,9 +124,11 @@ async def run_agent(client, config, system, prompt, images=None, session=None, t
     system, prompt = clean_text(system), clean_text(prompt)
     if len((system+prompt).encode('utf-8'))>MAX_INPUT_BYTES:
         raise ValidationError('本次审稿资料超过单轮容量，请缩小稿件或参考资料范围；没有截断当前稿件。')
+    effort=config.get('reasoning_effort')
     agent=Agent(name='稿序审稿助手',instructions=system,
         model=ReviewModel(config['model'],client), tools=tools or [],
-        model_settings=ModelSettings(parallel_tool_calls=False if tools else None,include_usage=True,preserve_raw_usage=True))
+        model_settings=ModelSettings(parallel_tool_calls=False if tools else None,include_usage=True,preserve_raw_usage=True,
+                                     extra_body={'reasoning_effort':effort} if effort else None))
     def text_only(value):
         if isinstance(value,str):return '[图片]' if value.startswith('data:image/') else value
         if isinstance(value,list):return [text_only(v) for v in value]
@@ -154,8 +157,11 @@ async def run_agent(client, config, system, prompt, images=None, session=None, t
         raise ValidationError('模型没有返回正文，请检查模型是否支持 Chat Completions')
     usage=result.context_wrapper.usage
     from model_controls import usage_metadata
-    return text.strip(),dict(engine='openai-agents',model=config['model'],
-        requests=usage.requests,**usage_metadata(result.raw_responses,config.get('context_window')),remote_tracing=False,
+    capacity=config.get('context_capacity') or config.get('context_window')
+    capacity_source=config.get('context_capacity_source') or ('configured' if capacity else None)
+    return text.strip(),dict(engine='openai-agents',model=config['model'],provider_id=config.get('provider_id'),
+        provider_name=config.get('provider_name'),context_capacity_source=capacity_source,
+        reasoning_effort_requested=effort,requests=usage.requests,**usage_metadata(result.raw_responses,capacity),remote_tracing=False,
         tools_used=[getattr(i.raw_item,'name','') for i in result.new_items if i.type=='tool_call_item'])
 
 
@@ -168,6 +174,8 @@ def safe_error(error):
         # quote the manuscript or the original request.
         if code in (400,413,422) and CONTEXT_OVERFLOW.search(str(error.body or error.message)):
             return ValidationError(CONTEXT_MESSAGE)
+        if code in (400,422) and 'reasoning_effort' in str(error.body or error.message).lower():
+            return ValidationError('服务商未接受所选思考强度。可在模型详情切回「服务商默认」后重试。')
         hint={401:'密钥无效或无权限',403:'没有该模型的访问权限',404:'接口地址或模型名称不正确',429:'额度不足或请求频率过高'}.get(code,'服务暂不可用')
         return ValidationError(f'模型接口返回 HTTP {code}：{hint}。输入与已有执行记录已保留。')
     if isinstance(error,(APIConnectionError,TimeoutError,OSError,httpx.TransportError)):
@@ -223,8 +231,9 @@ def complete(config, system, prompt, images=None, binding=None):
                 if session:session.close()
     try:
         async def bounded():
-            async with asyncio.timeout(600):return await execute()
+            async with asyncio.timeout(600):return await interruptible_review(execute)
         return asyncio.run(bounded())
+    except ReviewStopped:raise
     except Exception as error:raise safe_error(error) from None
 
 
@@ -238,5 +247,6 @@ def transcribe(config, blob, name, mime):
             result=await client.audio.transcriptions.create(model=model,file=('audio.'+ext,blob,mime))
             from domain import required
             return required(result.text,'音轨转写结果',100000)
-    try:return asyncio.run(execute())
+    try:return asyncio.run(interruptible_review(execute))
+    except ReviewStopped:raise
     except Exception as error:raise safe_error(error) from None

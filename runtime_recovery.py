@@ -9,7 +9,7 @@ from domain import ValidationError
 
 def application_build(root):
     """Identify the application code and locked dependencies, independent of installation path."""
-    files = [p for p in root.glob('*.py') if p.name != 'build_release.py']
+    files = [p for p in root.glob('*.py') if p.name not in ('build_release.py', 'build_macos.py')]
     files += [p for p in (root / 'static').glob('*') if p.suffix in ('.js', '.css', '.html', '.svg')]
     files.append(root / 'requirements-lock.txt')
     fingerprint = hashlib.sha256(sys.version.encode())
@@ -24,7 +24,7 @@ BUILD_ID = application_build(Path(__file__).resolve().parent)
 
 
 def public_runtime():
-    return dict(app='creator-workbench', pid=os.getpid(), build_id=BUILD_ID,
+    return dict(app='creator-workbench', pid=os.getpid(), build_id=BUILD_ID, platform=sys.platform,
                 recovery_supported=True, ai_engine='openai-agents')
 
 

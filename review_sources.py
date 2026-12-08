@@ -16,7 +16,7 @@ TEXT_LABELS = {
 }
 
 
-def build_review_sources(snapshot, package, selected_skills, memories, media=None, images=None):
+def build_review_sources(snapshot, package, selected_skills, memories, media=None, images=None, *, cases=()):
     script = snapshot.get('script') or {}
     project = snapshot.get('project') or {}
     form = snapshot.get('content_form') or {}
@@ -159,4 +159,15 @@ def build_review_sources(snapshot, package, selected_skills, memories, media=Non
             continue
         add('image', '', image.get('source_label') or f'配图 {number}', 'image', source_id,
             'images', version_id=current_version)
+    for index, case in enumerate(cases):
+        if case.get('project_id') != project_id or not case.get('confirmed') or not case.get('enabled'):
+            continue
+        title = case['title']
+        version = case.get('version_number')
+        if version:
+            title += f' · V{version}'
+        for field, label in (('original', '历史原文'), ('reason', '退回原因'), ('revised', '参考改法')):
+            if case.get(field):
+                add('case', case[field], f'{title} · {label}', 'historical_case', case['id'],
+                    f'retrieved_cases[{index}].{field}', revision_id=case.get('version_id'))
     return result

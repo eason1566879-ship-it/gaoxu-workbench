@@ -8,9 +8,10 @@ function styleScopeLabel(r){return r.scope==='creator'?`${r.creator_name||'当�
 function styleReferenceCards(refs,editable=false){
  return refs.map(r=>`<article class="style-reference-card"><div class="style-reference-heading"><div><strong>${esc(r.title)}</strong><small>V${r.version_number||1} · ${esc(r.match_basis||styleScopeLabel(r))}${r.enabled===false?' · 已停用':''}</small></div>${editable?button('编辑','style-edit','ghost',`data-id="${esc(r.id)}"`):''}</div>${r.guidance?`<p class="style-reference-guidance">${esc(r.guidance)}</p>`:''}<details><summary>查看样稿${r.source_number?' · 来源稿 V'+r.source_number:''}</summary><p class="pre-wrap">${esc(r.body||'')}</p></details></article>`).join('');
 }
-function styleReferenceEntry(projectId,context={}){
+function styleReferenceEntry(projectId,context={},prominent=false){
  const count=styleReferenceList(projectId,context).filter(r=>r.enabled).length;
- return button('认可样稿'+(count?' · '+count:''),'style-manage','ghost',`data-project="${esc(projectId)}" data-creator="${esc(context.creatorId||'')}" data-form="${esc(context.formId||'')}"`);
+ const label=prominent?`${icon('file')}<span>认可样稿</span><small>${count} 份启用</small>${icon('chevron')}`:'认可样稿'+(count?' · '+count:'');
+ return button(label,'style-manage',prominent?'project-style-entry':'ghost',`data-project="${esc(projectId)}" data-creator="${esc(context.creatorId||'')}" data-form="${esc(context.formId||'')}"`);
 }
 function styleManuscriptInfo(){
  const refs=detail.style_references||[];

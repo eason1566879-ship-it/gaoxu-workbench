@@ -18,7 +18,7 @@ from feishu_suggestions import original_blocks, original_text, registered_sectio
 from feishu_revision_service import revision_write
 from review_handoff import current_review_inputs, feedback_text, opinion_scope_matches, review_applies
 from review_verdicts import verified_manuscript_refs
-from review_workflow import sheet_writeback_key
+from review_workflow import sheet_writeback_key, source_key
 
 
 # Only propose literal replacements when the reply explicitly names both sides.
@@ -34,7 +34,7 @@ def _replacements(text):
             yield original, replacement
 
 
-def _review_context(store, c, script_id, run_id):
+def _review_context(store, c, script_id, run_id, *, allow_partial=False):
     script = store.one(c, 'scripts', script_id)
     store.ensure_script_writable(c, script_id)
     run = store.one(c, 'runs', run_id)
@@ -42,6 +42,25 @@ def _review_context(store, c, script_id, run_id):
     generated = None
     input_script = script
     equivalent_versions = ()
+    workflow = snapshot.get('review_workflow') or {}
+    source = (snapshot['version'].get('package') or {}).get('source') or {}
+    read_id = workflow.get('source_read_id')
+    identity = 'user'
+    if read_id:
+        read = store.one(c, 'review_reads', read_id)
+        if read['script_id'] != script_id:
+            raise Conflict('稿件来源不匹配。')
+        source, identity = json.loads(read['source']), read['identity']
+    partial = (allow_partial and run['mode']=='review' and workflow.get('selected_feishu_comments')
+               and source.get('kind')=='feishu' and not source.get('sheet_id'))
+    equivalent_reads = store.review_source_reads(c, script)
+    if partial:
+        current_read = store.current_source_read(c, script)
+        if (not current_read or current_read['comments_error'] or current_read['identity'] != identity
+                or source_key({'source':json.loads(current_read['source'])}) != source_key({'source':source})):
+            raise Conflict('请先从同一份飞书文档更新正文和评论，再预览局部修改。')
+        equivalent_versions = (snapshot['version']['id'],)
+        equivalent_reads = {read_id}
     if run['mode'] == 'pipeline' and run['output_version_id']:
         output = store.one(c, 'versions', run['output_version_id'])
         if (output['id'] != script['current_version_id'] or output['script_id'] != script_id
@@ -52,7 +71,7 @@ def _review_context(store, c, script_id, run_id):
         # This run reviewed the parent and produced the current version. Check its
         # original inputs against the actual current stage, requirements and read.
         input_script = dict(script, current_version_id=output['parent_id'])
-    elif run['mode'] == 'review' and snapshot['version']['id'] != script['current_version_id']:
+    elif not partial and run['mode'] == 'review' and snapshot['version']['id'] != script['current_version_id']:
         old = sheet_writeback_key(snapshot['version'].get('package') or {})
         if old is not None:
             current = store.one(c,'versions',script['current_version_id'])
@@ -60,22 +79,14 @@ def _review_context(store, c, script_id, run_id):
                 equivalent_versions = (snapshot['version']['id'],)
     if (run['script_id'] != script_id or run['status'] != 'completed' or
         not review_applies(snapshot, input_script, store._review_stage(c, script_id),
-                           store.review_source_reads(c, script), current_review_inputs(c, script_id),
+                           equivalent_reads, current_review_inputs(c, script_id),
                            equivalent_versions=equivalent_versions)):
         raise Conflict('稿件或审稿依据已变化，请对当前稿件重新审稿。')
     if snapshot.get('legacy_private_reply'):
         raise ValidationError('请从当前稿件的对话打开标注。')
-    source = snapshot['version']['package'].get('source') or {}
-    read_id = (snapshot.get('review_workflow') or {}).get('source_read_id')
-    identity = 'user'
-    if read_id:
-        read = store.one(c, 'review_reads', read_id)
-        if read['script_id'] != script_id:
-            raise Conflict('稿件来源不匹配。')
-        source, identity = json.loads(read['source']), read['identity']
     if source.get('kind') != 'feishu':
         raise ValidationError('写回需要关联飞书文档或电子表格。')
-    return snapshot, dict(source, url=document_link(source.get('url'))[0]), identity, generated
+    return snapshot, dict(source, url=document_link(source.get('url'))[0]), identity, generated, partial
 
 
 def _review_rows(c, run_id, snapshot, original):
@@ -417,15 +428,94 @@ def _insert_paragraphs(store, reader, key, token, revision, blocks, script_id, r
     return revision
 
 
+def _comment_writeback(store, reader, document, revision, token, blocks, snapshot, data, apply):
+    from feishu_comment_locations import selected_comment_targets
+    from feishu_comment_writeback import selected_replacements, verify_replacements
+    from review_workflow import comment_context
+
+    script_id, run_id = data['script_id'], data['run_id']
+    frozen = snapshot['version']['package']['body']
+    selected = snapshot['review_workflow']['source_comments']
+
+    def validate(c):
+        _review_context(store,c,script_id,run_id,allow_partial=True)
+        # Successful retries can verify the write receipt even after rereading
+        # the changed text and its newly anchored comments.
+        receipt = c.execute("""SELECT run_id FROM feishu_revision_writes
+                WHERE document_id=? AND scope=? AND script_id=? AND pending IS NULL""",
+                            (document,'comments:'+run_id,script_id)).fetchone()
+        if receipt and receipt['run_id'] == run_id:
+            return
+        script = store.one(c, 'scripts', script_id)
+        version = store.one(c, 'versions', script['current_version_id'])
+        read = store._review_read(c, store.current_source_read(c, script)['id'])
+        verify_replacements(edits, selected, read, store.package_for(c, version, script)['body'])
+
+    proposed = None
+    try:
+        with store.db() as c:
+            reply = c.execute("""SELECT content FROM run_steps WHERE run_id=? AND stage='审核对话'
+                                  ORDER BY rowid DESC LIMIT 1""", (run_id,)).fetchone()
+            captured = store._review_read(c, snapshot['review_workflow']['source_read_id'])
+        # Rebuild character offsets from the frozen read, including replies created
+        # before the dialogue snapshot recorded offsets within a line.
+        selected_ids = {comment['external_id'] for comment in selected}
+        captured_comments = {comment['external_id']: comment for comment in comment_context(captured)
+                             if comment.get('external_id') in selected_ids}
+        if captured_comments.keys() != selected_ids:
+            raise Conflict('找不到这轮使用的飞书评论，请更新原稿和评论后重新改稿。')
+        targets = [captured_comments[comment['external_id']] for comment in selected]
+        selected_comment_targets(targets, captured['package']['body'], frozen)
+        edits = selected_replacements(reply[0] if reply else '', frozen, targets)
+        comments = {item['external_id']: item.get('text','') for item in selected}
+        proposed = [dict(before=edit['before'],after=edit['after'],comments=[comments[key] for key in edit['ids']])
+                    for edit in edits]
+        if 'edited_replacements' in data:
+            values = data['edited_replacements']
+            if not isinstance(values, list) or len(values) != len(edits):
+                raise ValidationError('替换文案与本轮预览不一致，请重新打开预览。')
+            proposed = [dict(item, after=required(value,'替换文案',4000)) for item, value in zip(proposed, values)]
+            edits = [dict(edit, after=value['after']) for edit, value in zip(edits, proposed)
+                     if edit['before'] != value['after']]
+            if not edits:
+                raise ValidationError('改文与原句相同，暂无需要写回的内容。')
+        by_id = {block['block_id']:block for block in blocks}
+        view = revision_write(store, reader, document, revision, token, by_id, frozen, None, data, validate, apply,
+                              comment_edits=edits, comment_paragraphs=_paragraphs(blocks))
+    except Conflict as error:
+        if apply:
+            raise
+        view = dict(mode='blocked', reason=str(error), paragraphs=[], count=0)
+    if not apply and proposed and not view.get('format_only') and view['mode']!='unchanged':
+        from feishu_revision_diff import _diff
+        for item in proposed:
+            item['parts'] = [dict(kind=kind,text=text) for kind,text in _diff(item['before'], item['after'])]
+        view['editable_replacements'] = proposed
+    return view
+
+
+def _manual_pairs(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= 30 or any(not isinstance(row, dict) for row in value):
+        raise ValidationError('请提供 1 到 30 处原句和对应改文。')
+    pairs = [dict(before=required(row.get('before'), '飞书当前原句', 4000),
+                  after=required(row.get('after'), '替换文案', 4000)) for row in value]
+    if any('\n' in row['before'] or row['before'] == row['after'] for row in pairs):
+        raise ValidationError('每条原句请填写同一段中的一处文字，并输入不同的改文。')
+    return pairs
+
+
 def annotations(server, data, apply=False):
     store = server.store
     script_id, run_id = data['script_id'], data['run_id']
     with store.db() as c:
-        snapshot, source, identity, generated = _review_context(store,c,script_id,run_id)
+        snapshot, source, identity, generated, partial = _review_context(
+            store,c,script_id,run_id,allow_partial=not apply or data.get('write_mode')=='revision')
         receipts = {r['item_id']:dict(r) for r in c.execute('''SELECT a.*, i.operation_id,i.parent_id,i.left_id,
                     i.right_id,i.position,i.base_revision,i.new_block_id FROM feishu_annotations a
                     LEFT JOIN feishu_annotation_insertions i USING(run_id,item_id) WHERE a.run_id=?''',(run_id,))}
     if source.get('sheet_id'):
+        if any(key in data for key in ('manual_pairs','edited_text','edited_replacements','edited_suggestion_text')):
+            raise ValidationError('表格请使用原有单元格写回。')
         from feishu_sheet_writeback import sheet_writeback
         return sheet_writeback(server,data,snapshot,source,identity,generated,apply)
     selected = data.get('items')
@@ -445,6 +535,26 @@ def annotations(server, data, apply=False):
     connector = server.feishu
     reader = connector.api.client if connector.mode=='api' else connector.reader if connector.mode=='cli' else connector.manual
     key, title, revision, token, blocks = _document(reader, source, identity)
+    if 'manual_pairs' in data:
+        if apply and not writing_revision:
+            raise ValidationError('请先预览改动，再确认写回。')
+        pairs = _manual_pairs(data['manual_pairs'])
+        originals = original_blocks(blocks, registered_sections(store,key))
+        def check_manual(c):
+            _review_context(store,c,script_id,run_id,allow_partial=True)
+        view = revision_write(store,reader,key,revision,token,{b['block_id']:b for b in originals},'',None,
+                              data,check_manual,apply,manual_pairs=pairs,comment_paragraphs=_paragraphs(originals))
+        if apply:
+            return view
+        return dict(title=title,url=source['url'],identity=identity,revision_id=revision,revision=view,
+                    source_type='docx',manual_revision=True,rows=[],paragraphs=[])
+    if partial:
+        originals = original_blocks(blocks, registered_sections(store,key))
+        view = _comment_writeback(store, reader, key, revision, token, originals, snapshot, data, apply)
+        if apply:
+            return view
+        return dict(title=title, url=source['url'], identity=identity, revision_id=revision, revision=view,
+                    source_type='docx', selected_comments=True, rows=[], paragraphs=[])
     sections = registered_sections(store,key)
     blocks_by_id = {b['block_id']:b for b in blocks}
     body = snapshot['version']['package'].get('body') or snapshot['version'].get('content') or ''
@@ -468,11 +578,12 @@ def annotations(server, data, apply=False):
     suggestion_view = None
     revision_view = None
     if not writing_marks:
-        from annotation_drafts import whole_draft
+        from annotation_drafts import split_draft_materials, whole_draft
         previous = snapshot.get('suggestion_followup')
         context = {'context_article':snapshot['final_draft_article']} if 'final_draft_article' in snapshot else {}
         if generated:
-            draft = dict(article=None, heading='建议稿', text=generated['body'])
+            publication, appendix = split_draft_materials(generated['body'])
+            draft = dict(article=None, heading='建议稿', text=publication, appendix=appendix) if publication.strip() else None
         else:
             draft = whole_draft(snapshot.get('instruction') or '',rewrite_reply,body,previous,**context) if rewrite_reply else None
         def check_current(c):
@@ -486,11 +597,37 @@ def annotations(server, data, apply=False):
                 first, separator, rest = draft['text'].partition('\n')
                 if title.strip() and separator and first.strip() == title.strip() and body.split('\n', 1)[0].strip() == title.strip():
                     revision_draft = dict(draft, text=rest)
+            if 'edited_text' in data:
+                if not revision_draft:
+                    raise ValidationError('请先打开一份可写回的净稿预览。')
+                publication, _ = split_draft_materials(required(data['edited_text'],'改后正文',100000))
+                revision_draft = dict(revision_draft,text=required(publication,'改后正文',100000))
             revision_view = revision_write(store,reader,key,revision,token,original,body,revision_draft,data,check_current,
-                                           writing_revision,previous=previous,version_id=snapshot['version']['id'])
+                                           writing_revision,previous=previous,version_id=snapshot['version']['id'],
+                                           source_read_id=(snapshot.get('review_workflow') or {}).get('source_read_id'))
+            if not apply and revision_draft:
+                revision_view['editable_text'] = revision_draft['text']
+                if draft.get('appendix'):
+                    revision_view['suggestion_appendix'] = draft['appendix']
+                    revision_view['notice'] = ' '.join(filter(None, (revision_view.get('notice'), '编辑建议可在「完整建议版」查看。')))
+                if revision_view['mode'] == 'ready':
+                    from feishu_revision_diff import CannotAlign, editable_revision_parts
+                    try:
+                        revision_view['editable_parts'] = editable_revision_parts(
+                            key,original,revision_draft['article'],revision_draft['text'])
+                    except CannotAlign:
+                        # The editor can show the signed paragraph diff above
+                        # the draft when the marks cannot be displayed in line.
+                        pass
         if writing_revision:
             return revision_view
         previous_section = previous if previous and previous.get('origin') != 'revision' else None
+        if draft and draft.get('appendix'):
+            draft = dict(draft, text=draft['text'] + '\n\n' + draft['appendix'])
+        if 'edited_suggestion_text' in data:
+            if not draft:
+                raise ValidationError('请先打开一份完整建议稿。')
+            draft = dict(draft,text=required(data['edited_suggestion_text'],'改后正文',100000))
         suggestion_view = suggestion(store,reader,key,revision,token,blocks_by_id,sections,draft,data,check_current,
                                      writing_suggestion,previous=previous_section)
         if writing_suggestion:
@@ -548,7 +685,7 @@ def annotations(server, data, apply=False):
                             reason=' '.join(filter(None, [coverage['reason'], reason])))
         if coverage is not None:
             coverage['insertions'] = list(inserts.values())
-        return dict(title=title,url=source['url'],identity=identity,revision_id=revision,
+        return dict(title=title,url=source['url'],identity=identity,revision_id=revision,source_type='docx',
                     rows=rows,paragraphs=list(manual.values()),draft_coverage=coverage,suggestion=suggestion_view,
                     revision=revision_view, generated_version=generated['number'] if generated else None)
     changes = defaultdict(list)

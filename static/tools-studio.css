@@ -1,17 +1,19 @@
 /* Secondary tools share the same reading measure and low-density controls as the desk. */
 .studio-tools-page {
-  width: min(100%, 1000px);
+  width: min(100%, 1128px);
   margin-inline: auto;
   min-width: 0;
 }
 .studio-tools-page .page-heading { margin-bottom: 20px; }
-.studio-settings { max-width: 850px; }
-.studio-settings .settings-layout { display: flex; flex-direction: column; align-items: stretch; gap: 0; }
+.studio-settings .settings-layout { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
+.studio-settings-sections { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 15px; }
+.studio-settings-sections .btn { color: var(--theme-strong); }
+.studio-settings .settings-layout > [id] { scroll-margin-top: calc(var(--masthead-height) + 12px); }
 .studio-settings .studio-setting-group,
 .studio-settings .studio-connection {
-  border: 0; border-bottom: 1px solid var(--line);
-  border-radius: 0; box-shadow: none; margin: 0; padding: 0;
-  background: transparent; color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--radius); box-shadow: none; margin: 0; padding: 0 13px;
+  background: var(--paper); color: var(--ink);
 }
 .studio-settings .studio-connection,
 .studio-setting-group > summary {
@@ -251,8 +253,8 @@ form[data-kind="learning-manager"] .modal-foot { display: none; }
 }
 :is(.desk-projects, .studio-library, .studio-cases) > .page-heading h1 {
   margin: 0;
-  font-size: clamp(21px, 1.5vw, 25px);
-  font-weight: 650;
+  font-size: clamp(26px, 3vw, 39px);
+  font-weight: 700;
   line-height: 1.35;
   letter-spacing: -.025em;
 }

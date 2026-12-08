@@ -42,7 +42,7 @@ const paths = {
 };
 const icon = name => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name]||paths.file}"/></svg>`;
 const button=(text,action,cls='',extra='')=>`<button type="button" class="btn ${cls}" data-action="${action}" ${extra}>${text}</button>`;
-const statusNames={draft:'待 AI 审稿',reviewed:'待你处理',approved:'已归档',queued:'排队中',running:'运行中',completed:'已完成',failed:'执行失败'};
+const statusNames={draft:'待 AI 审稿',reviewed:'待你处理',approved:'已归档',queued:'排队中',running:'运行中',completed:'已完成',failed:'执行失败',cancelled:'已停止'};
 const badge=s=>`<span class="status ${s}">${statusNames[s]||esc(s)}</span>`;
 const fmt = (value, full=false) => value ? new Date(value).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',...(full?{year:'numeric'}:{})}) : '—';
 const rel=value=>{const n=Math.max(0,Date.now()-new Date(value));return n<60000?'刚刚':n<3600000?Math.floor(n/60000)+' 分钟前':n<86400000?Math.floor(n/3600000)+' 小时前':fmt(value)};
@@ -50,6 +50,7 @@ const empty=(title,desc,action='')=>`<div class="empty">${icon('file')}<h3>${tit
 let S=null, detail=null, dirty=false, activeHash='', modalDirty=false, toastTimer, loading=false, pollBusy=false, editorBusy=false, settingsDirty=false,editorEpoch=0;
 let pendingDetailRefresh=null;
 const listViews=new Map();
+let workbenchDashboard=()=>overview();
 let modelTestRequest=0;
 const ui={filter:'all',search:'',projectFilter:'all',projectTab:'scripts',editorTab:'edit',mode:'pipeline',instruction:'',selectedSkills:[],runId:null,left:null,right:null};
 const app=$('#app'), modalRoot=$('#modal-root');
@@ -130,7 +131,12 @@ async function testSavedModel(button){
 async function refresh(){S=await api('/api/state')}
 function route(){const [page='overview',id]=location.hash.slice(1).split('/');return {page,id}}
 function navigate(hash){if(location.hash===hash){render()}else location.hash=hash}
-function isListPage(hash){return hash==='#overview'||hash.startsWith('#project/')}
+function focusManuscriptSearch(){
+ const search=$('#search-scripts');
+ search?.scrollIntoView({block:'center'});
+ search?.focus({preventScroll:true});
+}
+function isListPage(hash){return hash==='#overview'||hash==='#manuscripts'||hash.startsWith('#manuscripts/')||hash.startsWith('#project/')}
 function rememberListPosition(){
  if(!activeHash||activeHash!==location.hash||!isListPage(activeHash))return;
  const view=listViews.get(activeHash)||{};
@@ -184,8 +190,10 @@ function sidebar(){
  const management=[['skills','skill','审稿 Skill'],['cases','history','项目案例库'],['runs','clock','运行记录'],['settings','settings','工作台设置']];
  const managing=management.some(([page])=>page===r.page);
  return `<aside class="sidebar" id="workspace-sidebar"><button type="button" class="icon-button mobile-close" data-action="close-menu" aria-label="关闭导航">${icon('close')}</button>
- <nav aria-label="主导航"><a class="nav-item ${r.page==='overview'?'active':''}" href="#overview" ${r.page==='overview'?'aria-current="page"':''}>${icon('file')}最近稿件</a></nav>
- <div class="project-nav-heading"><a href="#projects" class="nav-label" ${r.page==='projects'?'aria-current="page"':''}>项目空间 ${icon('chevron')}</a><button type="button" class="project-add" data-action="new-project" aria-label="新建项目" title="新建项目">${icon('plus')}</button></div><nav class="project-nav" aria-label="我的项目与脚本">${projectNavigation()}</nav>
+ <nav aria-label="主导航"><a class="nav-item ${r.page==='overview'?'active':''}" href="#overview" ${r.page==='overview'?'aria-current="page"':''}>${icon('sidebar')}工作台总览</a>
+ <a class="nav-item ${['manuscripts','script'].includes(r.page)?'active':''}" href="#manuscripts" ${r.page==='manuscripts'?'aria-current="page"':''}>${icon('file')}全部稿件</a>
+ <a class="nav-item ${['projects','project'].includes(r.page)?'active':''}" href="#projects" ${r.page==='projects'?'aria-current="page"':''}>${icon('folder')}项目空间</a></nav>
+ <div class="project-nav-heading"><a href="#projects" class="nav-label">常用项目 ${icon('chevron')}</a><button type="button" class="project-add" data-action="new-project" aria-label="新建项目" title="新建项目">${icon('plus')}</button></div><nav class="project-nav" aria-label="我的项目与脚本">${projectNavigation()}</nav>
  <details class="management-nav" ${managing?'open':''}><summary class="nav-item ${managing?'management-current':''}">${icon('settings')}管理与设置<span class="management-chevron">${icon('chevron')}</span></summary><nav aria-label="管理与设置">${management.map(([p,i,n])=>`<a class="nav-item ${r.page===p?'active':''}" ${r.page===p?'aria-current="page"':''} href="#${p}">${icon(i)}${n}</a>`).join('')}</nav></details>
  </aside>`;
 }
@@ -238,7 +246,9 @@ document.addEventListener('click',e=>{
 let previousShellHash='';
 function shell(content){
  if(!presentedModelRevision)presentedModelRevision=S.settings.model_revision;
- const r=route(),names={project:'项目空间',projects:'项目空间',cases:'项目案例库',skills:'审稿 Skill',runs:'运行记录',settings:'工作台设置'};
+ const r=route(),names={overview:'工作台',manuscripts:'稿件',project:'项目空间',projects:'项目空间',cases:'项目案例库',skills:'审稿 Skill',runs:'运行记录',settings:'工作台设置'};
+ const management=[['skills','审稿 Skill'],['cases','项目案例库'],['runs','运行记录'],['settings','工作台设置']];
+ const managementNav=management.some(([page])=>page===r.page)?`<nav class="studio-management-tabs" aria-label="管理与设置">${management.map(([page,label])=>`<a href="#${page}" ${page===r.page?'aria-current="page"':''}>${label}</a>`).join('')}</nav>`:'';
  let context='';
  if(r.page==='script'&&detail?.project){
    context=`<a href="#project/${esc(detail.project_id)}">${esc(detail.project.name)}</a>`;
@@ -248,13 +258,13 @@ function shell(content){
  const header=`<header class="topbar studio-masthead"><div class="studio-identity"><button type="button" class="icon-button mobile-toggle" data-action="menu" aria-label="展开侧栏" aria-controls="workspace-sidebar">${icon('sidebar')}</button>
  <a class="brand" href="#overview" aria-label="稿序首页"><img src="/static/favicon.svg" alt="" width="32" height="32"><strong>稿序</strong></a>
  ${context?`<div class="studio-context">${context}</div>`:''}</div>
- <div class="top-right">${themePicker()}<button class="icon-button studio-help" data-action="help" aria-label="使用说明" title="使用说明">${icon('help')}</button></div></header>`;
+ <div class="top-right"><a class="btn studio-global-search" href="#manuscripts/search" data-action="global-manuscript-search" aria-label="搜索稿件" title="搜索稿件">${icon('search')}<span>搜索稿件</span></a>${themePicker()}<button class="icon-button studio-help" data-action="help" aria-label="使用说明" title="使用说明">${icon('help')}</button></div></header>`;
  const navScroll=$('.project-nav')?.scrollTop||0;
  const focused=document.activeElement;
  const focusedLink=$('#workspace-sidebar')?.contains(focused)?focused.closest('a[href]')?.getAttribute('href'):null;
  const keepDrawer=previousShellHash===location.hash&&!!$('.shell.mobile-open');
  previousShellHash=location.hash;
- app.innerHTML=`<div class="shell studio-shell${r.page==='script'?' focus-shell':''}" data-page="${esc(r.page)}">${header}${sidebar()}<button type="button" class="nav-scrim" data-action="close-menu" aria-label="关闭导航" tabindex="-1"></button><main class="main" id="workspace-main"><div class="content">${content}</div></main></div>`;
+ app.innerHTML=`<div class="shell studio-shell${r.page==='script'?' focus-shell':''}" data-page="${esc(r.page)}">${header}${sidebar()}<button type="button" class="nav-scrim" data-action="close-menu" aria-label="关闭导航" tabindex="-1"></button><main class="main" id="workspace-main"><div class="content">${managementNav}${content}</div></main></div>`;
  syncSidebar(keepDrawer);
  const nav=$('.project-nav');
  if(nav)nav.scrollTop=navScroll;
@@ -325,7 +335,7 @@ function runsView(){
   days.get(date).push(run);
  }
  const list=Array.from(days,([date,runs])=>`<section class="history-day"><h2>${esc(date)}</h2><ul>${runs.map(r=>`<li><button type="button" class="history-entry" data-action="run-detail" data-id="${esc(r.id)}"><span class="history-entry-copy"><strong>${esc(r.title)}</strong><small>${esc(r.project_name)} · ${esc(r.creator_name)}${r.stage?' · '+esc(r.stage):''}</small></span>${badge(r.status)}<time datetime="${esc(r.created_at)}">${new Date(r.created_at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})}</time>${icon('chevron')}</button></li>`).join('')}</ul></section>`).join('');
- return `<div class="studio-tools-page studio-history">${pageHeading('运行记录','')}${list||empty('还没有运行记录','第一次审稿完成后，可以在这里查看使用的模型、规则和结果。','<a class="btn" href="#overview">打开最近稿件</a>')}</div>`;
+ return `<div class="studio-tools-page studio-history">${pageHeading('运行记录','')}${list||empty('还没有运行记录','第一次审稿完成后，可以在这里查看使用的模型、规则和结果。','<a class="btn" href="#manuscripts">打开稿件列表</a>')}</div>`;
 }
 let modelReturnContext=null;
 const modelReturnKey=()=>'workbench.model-return.'+S.data_path;
@@ -449,9 +459,11 @@ function settingsView(){
  ui.modelReturn=readModelReturn()?.target||null;
  const cfg=S.settings,configured=ready(),needsAttention=!!cfg.configuration_warning;
  const form=(cfg.configuration_warning?`<p class="notice error" role="status">${esc(cfg.configuration_warning)}</p>`:'')+providerSettingsContent(cfg);
- return `<div class="studio-tools-page studio-settings">${pageHeading('工作台设置','')}<div class="settings-layout">
- <details class="panel studio-setting-group" ${!configured||ui.modelReturn||ui.modelPanelOpen||needsAttention?'open':''}><summary><span class="setting-glyph">${icon('bot')}</span><span class="setting-caption"><strong id="model-panel-title" tabindex="-1">AI 模型连接</strong><small>${needsAttention?'连接设置需要核对':configured?esc(cfg.model)+' · 默认模型':'添加供应商和模型'}</small></span>${icon('down')}</summary>${form}</details><!-- model-connections-end -->
- <details class="panel studio-setting-group"><summary><span class="setting-glyph">${icon('download')}</span><span class="setting-caption"><strong>本地数据与备份</strong><small>备份、恢复工作区和管理本机服务</small></span>${icon('down')}</summary>
+ return `<div class="studio-tools-page studio-settings">${pageHeading('工作台设置','')}
+ <nav class="studio-settings-sections" aria-label="设置分区">${[['studio-model-settings','AI 模型连接'],['studio-feishu-settings','飞书连接'],['studio-backup-settings','本地数据与备份']].map(([id,label])=>button(label,'settings-section','ghost',`data-id="${id}" aria-controls="${id}"`)).join('')}</nav>
+ <div class="settings-layout">
+ <details class="panel studio-setting-group" id="studio-model-settings" ${!configured||ui.modelReturn||ui.modelPanelOpen||needsAttention?'open':''}><summary><span class="setting-glyph">${icon('bot')}</span><span class="setting-caption"><strong id="model-panel-title" tabindex="-1">AI 模型连接</strong><small>${needsAttention?'连接设置需要核对':configured?esc(cfg.model)+' · 默认模型':'添加供应商和模型'}</small></span>${icon('down')}</summary>${form}</details><!-- model-connections-end -->
+ <details class="panel studio-setting-group" id="studio-backup-settings"><summary><span class="setting-glyph">${icon('download')}</span><span class="setting-caption"><strong>本地数据与备份</strong><small>备份、恢复工作区和管理本机服务</small></span>${icon('down')}</summary>
  <section class="studio-backup"><a class="btn" href="/api/export" download>${icon('download')}备份全部工作数据</a><p class="field-help">包含稿件、版本、规则和运行记录。API Key 单独保存在本机。</p><details class="storage-location"><summary>查看存储位置</summary><code>${esc(S.data_path)}</code></details></section></details>
  </div></div>`;
 }
@@ -509,8 +521,15 @@ async function render(){
     if(returning.version!==fresh.current_version_id)toast('稿件已有新版，请核对原要求后再继续。');
    }
    if(ui.editorTab==='diff')await drawDiff();
+   if(ui.editorTab==='revision'&&typeof drawStudioRevision==='function')await drawStudioRevision();
    if(pendingDetailRefresh===r.id)pendingDetailRefresh=null;
- }else{detail=null;shell(({overview,projects,skills:skillsView,runs:runsView,settings:settingsView,project:()=>projectView(r.id)})[r.page]?.()||overview())}
+ }else{
+  detail=null;
+  const entering=activeHash!==location.hash;
+  if(entering&&r.page==='manuscripts')ui.filter=listViews.get(location.hash)?.filter||manuscriptRouteFilter(r.id);
+  shell(({overview:workbenchDashboard,manuscripts:overview,projects,skills:skillsView,runs:runsView,settings:settingsView,project:()=>projectView(r.id)})[r.page]?.()||workbenchDashboard());
+  if(entering&&r.page==='manuscripts'&&r.id==='search')focusManuscriptSearch();
+ }
  activeHash=location.hash;
 }
 async function loadReviewRun(id){
@@ -659,12 +678,41 @@ document.addEventListener('click',async e=>{
  if(action==='edit-skill'){skillModal(id);return}
  if(action==='help'){help();return}
  if(action==='settings'||action==='projects'){navigate('#'+action);return}
+ if(action==='global-manuscript-search'){
+   if(location.hash===el.hash&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey){e.preventDefault();focusManuscriptSearch()}
+   return;
+ }
+ if(action==='dashboard-filter'){
+   if(!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)listViews.delete(el.hash);
+   return;
+ }
  if(action==='open-script'){if(el.tagName!=='A')navigate('#script/'+id);return}
  if(action==='open-project'){navigate('#project/'+id);return}
- if(action==='filter'){ui.filter=value;await render();$('.desk-mine-filter')?.focus({preventScroll:true});return}
+ if(action==='filter'){ui.filter=value;await render();($('.desk-mine-filter')||$('#manuscript-status-filter'))?.focus({preventScroll:true});return}
  if(action==='project-tab'){ui.projectTab=value;await render();return}
  if(action==='model-setup-from-script'){e.preventDefault();openModelSetupForReview();return}
- if(action==='editor-tab'){requireSaved();ui.editorTab=value;await render();return}
+ if(action==='settings-section'){
+   const section=document.getElementById(id);
+   if(section?.tagName==='DETAILS')section.open=true;
+   (section?.querySelector('summary')||section?.querySelector('button'))?.focus({preventScroll:true});
+   section?.scrollIntoView({block:'start'});
+   return;
+ }
+ if(action==='editor-tab'){
+   requireSaved();const manuscriptTab=el.closest('.review-primary-tabs');const changed=ui.editorTab!==value;
+   const toConversation=el.hasAttribute('data-studio-conversation');
+   const fromReviewMenu=el.closest('.workflow-page-menu');
+   if(toConversation&&typeof setReviewLayout==='function')setReviewLayout($('.studio-chat')?.clientWidth<=760?'chat':'split');
+   ui.editorTab=value;await render();
+   const panel=$('#studio-manuscript');
+   if(changed&&panel&&(manuscriptTab||value==='report'))panel.scrollTop=0;
+   if(manuscriptTab&&ui.editorTab===value){
+     $$('[data-action="editor-tab"]',panel||document).find(tab=>tab.dataset.value===value)?.focus({preventScroll:true});
+   }
+   if(toConversation)$('#review-message')?.focus({preventScroll:true});
+   else if(fromReviewMenu)$('[data-studio-conversation]')?.focus({preventScroll:true});
+   return;
+ }
  if(action==='view-version'){versionModal(id);return}
  if(action==='run-detail'){await runModal(id);return}
  if(action==='save-version'){el.disabled=true;await saveVersion();return}
@@ -762,6 +810,15 @@ document.addEventListener('input',e=>{
 document.addEventListener('change',async e=>{try{
  const id=e.target.id;
  if(id==='project-filter'){ui.projectFilter=e.target.value;await render()}
+ if(id==='manuscript-status-filter'){
+   ui.filter=e.target.value;
+   const mine=$('.desk-mine-filter');
+   if(mine){
+     mine.dataset.value=ui.filter==='mine'?'all':'mine';
+     mine.setAttribute('aria-pressed',String(ui.filter==='mine'));
+   }
+   $('#script-table').innerHTML=scriptTable(S.scripts);
+ }
  if(id==='script-project'){$('#script-creator').innerHTML='<option value="">请选择这份稿件的达人</option>'+creatorOptions(e.target.value)}
  if(id==='agent-mode')ui.mode=e.target.value;
  if(e.target.name==='agent-skill')rememberReviewSkills($$('input[name=agent-skill]:checked').map(x=>x.value));
@@ -815,7 +872,7 @@ window.addEventListener('hashchange',async event=>{
    if(location.hash!==destination)return;
    await render();
    if(location.hash!==destination)return;
-   window.scrollTo?.(0,view?.top||0);
+   if(destination!=='#manuscripts/search')window.scrollTo?.(0,view?.top||0);
    if(destination==='#settings'&&ui.modelReturn){
      const title=$('#model-panel-title');
      title?.focus({preventScroll:true});
@@ -871,7 +928,11 @@ async function poll(){
        if(finishedHere&&dirty)toast('Agent 已结束。你的未保存修改仍在编辑框内，请先复制备份后查看最新记录。');
      }
    }else if(route().page!=='script'&&route().page!=='settings'&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName))await render();
-   for(const run of done)if(!dirty)toast(run.status==='completed'?'Agent 已完成，结果与版本已留存。':run.error||'Agent 执行失败，请查看运行记录。',run.status==='failed');
+   for(const run of done)if(!dirty){
+     if(run.status==='cancelled')toast('本轮审稿已停止。');
+     else if(run.status==='completed')toast('Agent 已完成，结果与版本已留存。');
+     else toast(run.error||'Agent 执行失败，请查看运行记录。',run.status==='failed');
+   }
  }catch(e){toast(e.message,true)}finally{pollBusy=false}
 }
 async function boot(){try{await refresh();if(!location.hash)history.replaceState(null,'','#overview');markRoutePosition();await render();setInterval(poll,3000)}catch(e){app.innerHTML=`<div class="initial-loading"><h2>工作台暂时无法打开</h2><p>${esc(e.message)}</p><p>请重新运行「启动工作台.cmd」后刷新页面。</p></div>`}}

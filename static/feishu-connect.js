@@ -9,11 +9,11 @@ function feishuConnectCard(){
  const step=feishuConnectStep(),expired=S.feishu?.user_authorization==='expired';
  const action=step===3?'查看连接':expired?'重新授权':step===2?'继续授权':'连接飞书';
  const description=step===3?'账号已授权，可读取有访问权限的稿件':expired?'账号授权已过期，重新授权后即可读取稿件':step===2?'应用已保存，继续授权即可读取稿件':'连接账号后可直接粘贴飞书稿件链接';
- return `<section class="panel feishu-connect-card studio-connection"><span class="setting-glyph" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m3 11 17-7-6 16-4-7-7-2Zm7 2 5-5"/></svg></span><div class="setting-caption"><h2>飞书稿件连接</h2><p>${description}</p></div>${button(action,expired?'connect-reauthorize':'connect-open',step===3?'':'primary')}</section>`;
+ return `<section class="panel feishu-connect-card studio-connection" id="studio-feishu-settings"><span class="setting-glyph" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m3 11 17-7-6 16-4-7-7-2Zm7 2 5-5"/></svg></span><div class="setting-caption"><h2>飞书稿件连接</h2><p>${description}</p></div>${button(action,expired?'connect-reauthorize':'connect-open',step===3?'':'primary')}</section>`;
 }
 settingsView=()=>{
  const settings=FeishuConnectBase.settingsView(),start='<div class="settings-layout">',endModel='<!-- model-connections-end -->';
- if(typeof ui!=='undefined'&&ui.modelReturn&&settings.includes(endModel))return settings.replace(endModel,endModel+feishuConnectCard());
+ if(settings.includes(endModel))return settings.replace(endModel,endModel+feishuConnectCard());
  return settings.replace(start,start+feishuConnectCard());
 };
 async function feishuConnectOpen(reauthorize=false){
@@ -110,7 +110,8 @@ function feishuConnectShow(){
  const url=feishuSafeURL(c.url),phase=ready?3:f.configured||['authorizing','waiting_auth','checking'].includes(c.state)?2:1;
  const steps=feishuConnectSteps(phase).replace('配置应用','创建应用').replace('登录授权',scope?'授权编辑':'授权读取');
  const actions=ready?button(feishuConnectReturn?.writeKind?'返回写回预览':feishuConnectReturn?'返回稿件，继续读取':'完成','connect-finish','primary')+button('重新授权读取权限','connect-reauthorize','ghost')+button('清除本机连接','connect-disconnect','ghost'):storageBlocked?button('检查修复结果','connect-auto-check','primary'):c.busy?button('检查连接','connect-auto-check')+button('暂停连接','connect-auto-cancel','ghost'):button(expired?'重新授权':f.configured?'继续授权':c.state==='error'?'重新连接':'连接飞书',expired?'connect-reauthorize':'connect-auto-start','primary');
- const message=storageBlocked?'飞书凭证无法保存到 Windows。请在本机双击 Start-Current-Workbench.cmd，启动器会检查并恢复异常后台。完成后回来检查，不要重复创建应用。':c.state==='waiting_auth'?(scope?'请在飞书授权页确认'+(scope==='sheet'?'表格':'文档')+'编辑权限，再返回写回预览。':'已有应用会保留。请在飞书「权限授权」页面确认稿件、配图和评论的读取权限。'):c.message||(f.configured?'已有应用会保留，请继续完成账号授权。':'工作台会自动准备连接。请按步骤在飞书官方页面完成确认。');
+ const storageMessage=S.runtime?.platform==='darwin'?(c.message||'请解锁本机钥匙串后检查飞书连接。'):'飞书凭证无法保存到 Windows。请在本机双击 Start-Current-Workbench.cmd，启动器会检查并恢复异常后台。完成后回来检查，不要重复创建应用。';
+ const message=storageBlocked?storageMessage:c.state==='waiting_auth'?(scope?'请在飞书授权页确认'+(scope==='sheet'?'表格':'文档')+'编辑权限，再返回写回预览。':'已有应用会保留。请在飞书「权限授权」页面确认稿件、配图和评论的读取权限。'):c.message||(f.configured?'已有应用会保留，请继续完成账号授权。':'工作台会自动准备连接。请按步骤在飞书官方页面完成确认。');
  showModal(ready?'飞书连接已完成':titles[c.state]||'连接飞书',steps+`<div class="feishu-auto-status" role="status"><h3>${ready?'飞书账号已连接':titles[c.state]||'自动准备，登录即可连接'}</h3><p>${ready?(scope?'授权已完成，可以返回刚才的预览继续写回。':'粘贴不同稿件链接即可读取；每份文档的访问权限会在读取时验证。'):esc(message)}</p></div>${url?`<a class="btn primary" href="${esc(url)}" target="_blank" rel="noreferrer">${c.state==='waiting_app'?'打开飞书创建页面':'继续飞书授权'} ↗</a><p class="field-help">如果没有看到新的飞书页面，请点击上方按钮。确认后工作台会自动更新，无需反复检查。</p>${c.qr?.startsWith('data:image/png;base64,')?`<img class="feishu-auth-qr" src="${esc(c.qr)}" alt="用飞书扫描二维码完成连接">`:''}`:''}<div class="actions">${actions}</div><p class="field-help">工作台会在你确认写回后，将所选版本写入飞书。</p><details class="feishu-advanced"><summary>高级：手动配置应用</summary><p class="field-help">已有应用凭证，或自动连接无法使用时，可切换到手动配置。</p>${button('填写 App ID 和 Secret','connect-config','ghost')}</details>`,'',true,'feishu-auto');
  if(url&&url!==feishuConnectLastURL){
   feishuConnectLastURL=url;

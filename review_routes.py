@@ -12,7 +12,7 @@ from document_images import embedded_images
 def read_feishu(server, d, retain_read=False):
     identity = d.get('identity', 'user')
     try:
-        observed = {}
+        observed = dict(include_comment_blocks=True)
         if d.get('script_id'):
             from feishu_revision_service import confirmed_revision_blocks
             receipts = confirmed_revision_blocks(server.store, d['script_id'])
@@ -28,6 +28,7 @@ def read_feishu(server, d, retain_read=False):
         return result
     url, kind, token = document_link(d.get('url'))
     result = dict(result, source=dict(result['source']))
+    comment_blocks = result.pop('comment_blocks', None)
     images = result.pop('images', [])
     attachment = None
     if images:
@@ -42,6 +43,10 @@ def read_feishu(server, d, retain_read=False):
             result['source']['image_missing'] = result['image_missing']
     try:
         result['comments'] = server.feishu.comments(dict(identity=identity, file_type=kind, file_token=token))
+        if comment_blocks is not None:
+            from feishu_comment_locations import attach_comment_locations
+            result['content'] = result['content'].strip()
+            attach_comment_locations(result['content'], comment_blocks, result['comments'])
         result['comments_error'] = ''
     except Exception as error:
         result['comments'] = None
@@ -92,6 +97,9 @@ def post(server, path, d):
             receipt = c.execute('''SELECT r.id FROM review_submissions s JOIN runs r ON r.id=s.run_id
                 WHERE s.request_id=? AND r.script_id=?''', (request_id, script_id)).fetchone()
         return {'run_id': receipt['id'] if receipt else None}
+    if path == '/api/review/stop':
+        return server.agent.stop(required(d.get('script_id'), '稿件编号', 100),
+                                 required(d.get('run_id'), '审稿任务编号', 100))
     if path in ('/api/review/annotation-preview','/api/review/annotation-write'):
         from feishu_annotations import annotations
         return annotations(server,d,apply=path.endswith('-write'))
@@ -135,6 +143,11 @@ def get(handler, path, query):
     store = handler.server.store
     if path == '/api/review/read':
         handler.send(store.review_read(query.get('script', [''])[0], query.get('read', [''])[0]))
+    elif path == '/api/review/writeback-record':
+        handler.send(store.review_writeback(query.get('script', [''])[0], query.get('receipt', [''])[0]))
+    elif path == '/api/review/manuscript-revision':
+        from manuscript_revision import manuscript_revision
+        handler.send(manuscript_revision(store, query.get('script', [''])[0]))
     elif path == '/api/review/export':
         with store.db() as c:
             opinion = store.one(c, 'review_opinions', query.get('opinion', [''])[0])

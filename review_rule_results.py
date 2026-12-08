@@ -87,7 +87,7 @@ def grouped_rule_lines(items):
     for (decision, kind), group in groups.items():
         if decision != 'required' or kind not in labels:
             parts = dict.fromkeys(f'{i["location"]} {i["observation"]}。{i["action"]}' for i in group)
-            yield decision, '；'.join(parts)
+            yield decision, '；'.join(parts), group
             continue
         by_scope = defaultdict(dict)
         for item in group:
@@ -100,4 +100,4 @@ def grouped_rule_lines(items):
         for terms, scopes in by_terms.items():
             scope = _scope_list(scopes)
             parts.append((scope + ' ' if scope else '') + '、'.join(terms))
-        yield decision, labels[kind] + '：' + '；'.join(parts) + '。'
+        yield decision, labels[kind] + '：' + '；'.join(parts) + '。', group

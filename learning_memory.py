@@ -83,7 +83,10 @@ class LearningMixin(ExplicitMemoryMixin):
                 run=self.one(c,'runs',source_id)
                 snap=json.loads(run['snapshot']);script=snap['script'];version=snap['version']
                 form=snap.get('content_form')
-                if run['status']!='completed' and not (allow_explicit and snap.get('dialogue') and explicit_memory_request(snap.get('instruction',''),dict(content_form_id=form['id'] if form else None))):raise ValidationError('审核完成后才能整理经验')
+                explicit_failure = (run['status']=='failed' and allow_explicit and snap.get('dialogue')
+                                    and explicit_memory_request(snap.get('instruction',''),dict(content_form_id=form['id'] if form else None)))
+                if run['status']!='completed' and not explicit_failure:
+                    raise ValidationError('审核完成后才能整理经验')
                 human=required(snap.get('instruction'),'人工补充要求',10000)
                 evidence=dict(human_text=human,changes='',source_label='审核对话',script_title=script['title'],version_number=version['number'])
             elif kind=='version':

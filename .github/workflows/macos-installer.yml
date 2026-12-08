@@ -1,0 +1,53 @@
+name: macOS installer
+
+on:
+  push:
+    branches: [codex/macos-installer-3.0.1]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package and test macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Check the native build environment
+        shell: bash
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          if [ "$(uname -m)" = x86_64 ]; then
+            test -f "$(brew --prefix openssl@3)/lib/libcrypto.a" || HOMEBREW_NO_AUTO_UPDATE=1 brew install openssl@3
+            rustc --version
+          fi
+      - name: Build the offline installer
+        run: python build_macos.py --version 3.0.1
+      - name: Install and check the packaged app
+        shell: bash
+        run: |
+          package="dist/Gaoxu-Workbench-3.0.1-macOS-${{ matrix.arch }}.pkg"
+          sudo /usr/sbin/installer -pkg "$package" -target /
+          /usr/bin/codesign --verify --strict "/Applications/稿序.app"
+          python build_macos.py --verify-app "/Applications/稿序.app"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Gaoxu-Workbench-3.0.1-macOS-${{ matrix.arch }}
+          path: dist/Gaoxu-Workbench-3.0.1-macOS-${{ matrix.arch }}.pkg
+          if-no-files-found: error
+          compression-level: 0

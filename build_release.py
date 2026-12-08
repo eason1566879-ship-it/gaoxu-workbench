@@ -6,6 +6,7 @@ from importlib import metadata
 from pathlib import Path
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -16,9 +17,9 @@ OUTPUT = ROOT / 'dist/Gaoxu-Workbench-Windows-x64.zip'
 APP_MODULES = '''
 agent annotation_drafts case_sheets content content_forms content_store core delivery delivery_routes document_images feishu_annotations feishu_suggestions
 feishu_revision_diff feishu_revision_service sheet_manuscript feishu_sheet_writeback feishu_sheet_output
-domain explicit_memory feedback_ai feishu feishu_api feishu_cli feishu_images feishu_scripts feishu_sheet_layout feishu_native_styles sheet_layout
-intake_previews launch_workbench learning_ai learning_history learning_memory manuscript_fields media model_controls
-project_brief review_context review_handoff review_hard_rules review_judgment review_memory review_output review_rule_results review_routes review_sources review_verdicts review_workflow runtime_recovery script_intake
+domain explicit_memory feedback_ai feishu feishu_api feishu_cli feishu_comment_locations feishu_comment_writeback feishu_images feishu_scripts feishu_sheet_layout feishu_native_styles sheet_layout
+intake_previews launch_workbench learning_ai learning_history learning_memory macos_keychain manuscript_fields manuscript_revision media model_controls
+project_brief review_context review_handoff review_hard_rules review_judgment review_memory review_output review_rule_results review_routes review_sources review_verdicts review_workflow run_control runtime_recovery script_intake
 script_lifecycle script_purge sdk_runtime sdk_sessions server style_references workspace_setup workspace_restore xlsx_display
 '''.split()
 CPYTHON_BINARIES = '''
@@ -32,19 +33,14 @@ libcrypto-3.dll libffi-8.dll libssl-3.dll sqlite3.dll zlib1.dll
 '''.split()
 
 
-def release_files():
+def application_files():
     for name in APP_MODULES:
         yield name + '.py', ROOT / (name + '.py'), None
-    for name in ('Start-Current-Workbench.cmd', 'Start-Workbench.cmd', '启动工作台.cmd', 'desktop-launcher.bat',
-                 '使用说明.txt', '卡审案例导入模板.csv', 'requirements-lock.txt', 'static/index.html'):
+    for name in ('使用说明.txt', '卡审案例导入模板.csv', 'requirements-lock.txt', 'static/index.html'):
         yield name, ROOT / name, None
     index = (ROOT / 'static/index.html').read_text(encoding='utf-8')
     for name in sorted(set(re.findall(r'(?:src|href)="/(static/[\w-]+\.(?:css|js|svg))"', index))):
         yield name, ROOT / name, None
-    cli = '.runtime/feishu-cli/node_modules/@larksuite/cli/'
-    yield cli + 'LICENSE', ROOT / cli / 'LICENSE', None
-    expected = bytes.fromhex('1b9babbff017bb5d4c9974f9ad547707aed61005196134b41e1e15764b213d74')
-    yield cli + 'bin/lark-cli.exe', ROOT / cli / 'bin/lark-cli.exe', expected
     # tesseract-ocr/tessdata_fast, revision 87416418657359cb625c412a48b6e1d6d41c29bd
     for filename, digest in {
         'chi_sim.traineddata': 'a5fcb6f0db1e1d6d8522f39db4e848f05984669172e584e8d76b6b3141e1f730',
@@ -53,6 +49,16 @@ def release_files():
     }.items():
         name = '.runtime/brief-ocr/' + filename
         yield name, ROOT / name, bytes.fromhex(digest)
+
+
+def release_files():
+    yield from application_files()
+    for name in ('Start-Current-Workbench.cmd', 'Start-Workbench.cmd', '启动工作台.cmd', 'desktop-launcher.bat'):
+        yield name, ROOT / name, None
+    cli = '.runtime/feishu-cli/node_modules/@larksuite/cli/'
+    yield cli + 'LICENSE', ROOT / cli / 'LICENSE', None
+    expected = bytes.fromhex('1b9babbff017bb5d4c9974f9ad547707aed61005196134b41e1e15764b213d74')
+    yield cli + 'bin/lark-cli.exe', ROOT / cli / 'bin/lark-cli.exe', expected
 
     python = Path(sys.base_prefix)
     for name in CPYTHON_BINARIES + ['DLLs/' + f for f in EXTENSIONS]:
@@ -112,4 +118,14 @@ def build(output=OUTPUT):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', type=Path, default=OUTPUT)
-    print(build(parser.parse_args().output))
+    parser.add_argument('--iscc', type=Path, help='Also build the Windows installer with Inno Setup 6 (ISCC.exe).')
+    args = parser.parse_args()
+    archive = build(args.output)
+    print(archive)
+    if args.iscc:
+        # Compile exclusively from the allowlisted ZIP, never from a live workbench.
+        with tempfile.TemporaryDirectory() as folder:
+            with zipfile.ZipFile(archive) as payload:
+                payload.extractall(folder)
+            subprocess.run([str(args.iscc.resolve()), '/Qp', '/DPayloadDir=' + folder,
+                            '/O' + str(archive.parent), str(ROOT / 'windows-installer.iss')], check=True)

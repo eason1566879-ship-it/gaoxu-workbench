@@ -17,7 +17,7 @@ def packed(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
-COMMENT_FIELDS = ('external_id','text','quote','location','resolved','author')
+COMMENT_FIELDS = ('external_id','text','quote','location','resolved','author','spans')
 
 
 def comment_context(source):
@@ -404,14 +404,25 @@ class ReviewWorkflowMixin(HandoffMixin):
                 JOIN runs r ON r.id=a.run_id WHERE r.script_id=? AND a.state='written' GROUP BY a.run_id""",(script_id,)))
             writeback_modes = {}
             for run_id, mode in c.execute("""SELECT run_id,'revision' FROM feishu_revision_writes
-                WHERE script_id=:script AND pending IS NULL AND run_id IS NOT NULL AND draft_text!=''
+                WHERE script_id=:script AND pending IS NULL AND run_id IS NOT NULL
+                  AND (draft_text!='' OR scope LIKE 'comments:%' OR scope LIKE 'manual:%')
                 UNION SELECT run_id,'suggestion' FROM feishu_suggestion_sections
                 WHERE script_id=:script AND pending IS NULL AND run_id IS NOT NULL AND body_id IS NOT NULL
                 UNION SELECT w.run_id,w.mode FROM feishu_sheet_writes w JOIN runs r ON r.id=w.run_id
                 WHERE r.script_id=:script AND w.completed=1""",
                 {'script':script_id}):
                 writeback_modes.setdefault(run_id, []).append(mode)
-            return dict(reads=reads, annotation_counts=annotation_counts, writeback_modes=writeback_modes, opinions=rows(c.execute('SELECT * FROM review_opinions WHERE script_id=? ORDER BY revision DESC', (script_id,))), stage=self._review_stage(c, script_id), stages=STAGES, context=self.review_context(c, script),
+            writebacks = rows(c.execute('''SELECT h.id,h.scope,h.run_id,h.created_at,h.after_revision,
+                COALESCE(v.number,json_extract(r.snapshot,'$.version.number')) AS version_number,
+                json_array_length(h.changes_json,'$.paragraphs') AS change_count
+                FROM feishu_revision_history h LEFT JOIN versions v ON v.id=h.version_id
+                LEFT JOIN runs r ON r.id=h.run_id WHERE h.script_id=? ORDER BY h.rowid DESC''',(script_id,)))
+            writebacks.extend(rows(c.execute('''SELECT w.scope,w.run_id,
+                json_extract(r.snapshot,'$.version.number') AS version_number FROM feishu_revision_writes w
+                LEFT JOIN runs r ON r.id=w.run_id WHERE w.script_id=? AND w.run_id IS NOT NULL
+                AND NOT EXISTS(SELECT 1 FROM feishu_revision_history h WHERE h.document_id=w.document_id
+                    AND h.scope=w.scope AND h.run_id=w.run_id) ORDER BY w.run_order DESC''',(script_id,))))
+            return dict(reads=reads, annotation_counts=annotation_counts, writeback_modes=writeback_modes, writebacks=writebacks, opinions=rows(c.execute('SELECT * FROM review_opinions WHERE script_id=? ORDER BY revision DESC', (script_id,))), stage=self._review_stage(c, script_id), stages=STAGES, context=self.review_context(c, script),
                         feedback_items=self.feedback_items(c,script_id), queue=self.review_queue(c,script),
                         sent=rows(c.execute('''SELECT s.*,EXISTS(SELECT 1 FROM feishu_annotations a WHERE a.opinion_id=s.opinion_id) AS via_feishu
                             FROM review_sent s WHERE s.script_id=? ORDER BY s.rowid DESC''',(script_id,))),
@@ -423,6 +434,18 @@ class ReviewWorkflowMixin(HandoffMixin):
             if item['script_id'] != script_id:
                 raise ValidationError('读取记录不属于当前稿件')
             return item
+
+    def review_writeback(self, script_id, receipt_id):
+        with self.db() as c:
+            row = c.execute('''SELECT changes_json FROM feishu_revision_history WHERE script_id=? AND id=?''',
+                            (script_id,receipt_id)).fetchone()
+            if not row:
+                raise ValidationError('没有找到这次写回的记录。')
+            from feishu_revision_diff import _diff
+            changes = json.loads(row['changes_json'])
+            return dict(block_count=changes['block_count'], paragraphs=[
+                dict(parts=[dict(kind=kind,text=text) for kind,text in _diff(item['before'],item['after'])])
+                for item in changes['paragraphs']])
 
     @staticmethod
     def _review_stage(c, script_id):

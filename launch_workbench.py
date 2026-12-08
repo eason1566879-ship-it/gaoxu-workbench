@@ -13,7 +13,8 @@ import webbrowser
 from runtime_recovery import BUILD_ID
 
 ROOT = Path(__file__).resolve().parent
-PROFILE = Path(os.environ.get('LOCALAPPDATA') or Path.home() / '.local/share') / 'Gaoxu/CreatorWorkbench'
+PROFILE = (Path.home() / 'Library/Application Support' if sys.platform == 'darwin'
+           else Path(os.environ.get('LOCALAPPDATA') or Path.home() / '.local/share')) / 'Gaoxu/CreatorWorkbench'
 DATA = PROFILE / 'workspace'
 URL = 'http://127.0.0.1:8859'
 LOG = PROFILE / 'logs/workbench-startup.log'
@@ -21,7 +22,7 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def runtime_python():
-    bundled = ROOT / 'runtime/python.exe'
+    bundled = ROOT / ('runtime/bin/python3' if sys.platform == 'darwin' else 'runtime/python.exe')
     if bundled.is_file():
         return bundled
     local = ROOT / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
@@ -71,7 +72,7 @@ def current_workspace(state):
 def credential_failure(state):
     feishu = state.get('feishu') if isinstance(state, dict) else None
     cli = feishu.get('cli') if isinstance(feishu, dict) else None
-    return isinstance(cli, dict) and cli.get('error_code') == 'credential_store_unavailable'
+    return os.name == 'nt' and isinstance(cli, dict) and cli.get('error_code') == 'credential_store_unavailable'
 
 
 def current_build(state):
@@ -173,12 +174,15 @@ def launch(open_browser=True, migrate_from=None):
                     if time.monotonic() > deadline:
                         raise RuntimeError('另一个启动器仍在运行，请稍后重试。')
                     time.sleep(0.3)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         state = read_state()
         if migrate_from is not None and DATA.exists():
             raise RuntimeError('当前用户已有工作区。请备份现有资料；启动器不会覆盖或合并已有数据。')
         reuse = current_workspace(state)
         if reuse and not current_build(state):
-            raise RuntimeError('同一工作区仍由其他版本的后台使用。请在原工作台设置中安全退出后台，再启动新版。较早的旧版可在保存工作后重启 Windows。')
+            raise RuntimeError('同一工作区仍由其他版本的后台使用。请在原工作台设置中安全退出后台，再启动新版。较早的旧版可在保存工作后重启电脑。')
         if reuse and credential_failure(state):
             recover(state)
             did_recover = True
@@ -194,10 +198,11 @@ def launch(open_browser=True, migrate_from=None):
                 print(f"已迁移 {migration['projects']} 个项目、{migration['scripts']} 份稿件、"
                       f"{migration['global_skills']} 条自建通用 Skill、{migration['global_memories']} 条通用经验。来源 {migration['path']}")
             python, environment = server_runtime()
+            python_options = ['-E', '-s', '-B'] if sys.platform == 'darwin' else []
             flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == 'nt' else 0
             with LOG.open('ab', buffering=0) as output:
                 process = subprocess.Popen(
-                    [str(python), '-u', str(ROOT / 'server.py'), '--port', str(urllib.parse.urlsplit(URL).port), '--data-dir', str(DATA), '--empty'],
+                    [str(python), *python_options, '-u', str(ROOT / 'server.py'), '--port', str(urllib.parse.urlsplit(URL).port), '--data-dir', str(DATA), '--empty'],
                     cwd=ROOT, env=environment, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
                     creationflags=flags, close_fds=True,
                     start_new_session=os.name != 'nt',

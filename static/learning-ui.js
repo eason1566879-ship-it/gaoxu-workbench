@@ -119,7 +119,7 @@ function learningLibrary(filter){
 function learningRecords(){
  const data=learningData(),cases=detail.matching_cases||[],recall=learningLastRecall();
  const latest=recall?`<p>${recall.version.id===detail.current_version_id?'上次审核':'历史 V'+recall.version.number+' 审核'}参考了 ${recall.count??recall.memories?.length??0} 条经验 · ${esc(recall.method||'')}。</p>`:'';
- const jobs=data.jobs.map(j=>`<p>V${esc(j.evidence.version_number)} · ${esc(j.evidence.source_label)} · ${{queued:'等待整理',running:'正在整理',completed:'已整理',failed:'未完成'}[j.status]} ${j.status==='failed'?button('重试','learning-retry','ghost',`data-id="${esc(j.id)}"`):''}${j.error?`<small>${esc(j.error)}</small>`:''}</p>`).join('');
+ const jobs=data.jobs.map(j=>`<p>V${esc(j.evidence.version_number)} · ${esc(j.evidence.source_label)} · ${{queued:'等待整理',running:'正在整理',completed:'已整理',failed:'未完成',cancelled:'已停止'}[j.status]} ${j.status==='failed'?button('重试','learning-retry','ghost',`data-id="${esc(j.id)}"`):''}${j.error?`<small>${esc(j.error)}</small>`:''}</p>`).join('');
  return `${latest||jobs?`<details class="memory-records"><summary>经验整理记录</summary>${latest}${jobs}</details>`:''}${cases.length?button('查看相关项目案例 · '+cases.length,'show-memory','ghost'):''}`;
 }
 function learningPaint(){

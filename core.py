@@ -2,6 +2,7 @@
 import hashlib
 import json
 import sqlite3
+from collections import defaultdict
 from contextlib import contextmanager, closing
 from pathlib import Path
 from domain import ValidationError,Conflict,ProjectConflict,ScriptCreationConflict,merge_edited_fields,uid,now,required,rows,SAMPLE_SKILLS
@@ -13,7 +14,8 @@ from learning_memory import LearningMixin
 from learning_history import PRIVATE_REPLY_NOTICE
 from review_workflow import ReviewWorkflowMixin, attach_sheet_writeback_status
 from review_handoff import DIALOGUE_CONTEXT_FIELDS, REVIEW_INPUT_MATCH, current_review_inputs, is_dialogue_only_answer, opinion_scope, opinion_scope_matches
-from review_verdicts import REVIEW_PARSE_ERROR, dialogue_answer_request, dialogue_reading, dialogue_rewrite, recover_dialogue_answer
+from review_verdicts import (REVIEW_PARSE_ERROR, attach_review_citations, dialogue_answer_request, dialogue_reading,
+                             dialogue_rewrite, recover_dialogue_answer)
 from content_forms import ContentFormsMixin
 from style_references import StyleReferencesMixin
 from script_lifecycle import ScriptLifecycleMixin
@@ -153,6 +155,12 @@ class Store(ContentMixin,MemoryMixin,DeliveryMixin,LearningMixin,ReviewWorkflowM
                     script_id TEXT NOT NULL REFERENCES scripts(id) ON DELETE CASCADE,
                     run_id TEXT, run_order INTEGER, draft_text TEXT, blocks_json TEXT NOT NULL DEFAULT '{}',
                     pending TEXT, PRIMARY KEY(document_id,scope));
+                CREATE TABLE IF NOT EXISTS feishu_revision_history (
+                    id TEXT PRIMARY KEY, document_id TEXT NOT NULL, scope TEXT NOT NULL,
+                    script_id TEXT NOT NULL REFERENCES scripts(id) ON DELETE CASCADE,
+                    run_id TEXT NOT NULL, version_id TEXT, before_revision INTEGER NOT NULL,
+                    after_revision INTEGER, created_at TEXT, changes_json TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS feishu_revision_history_script ON feishu_revision_history(script_id);
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active_run ON runs(script_id)
                     WHERE status IN ('queued','running');
             ''')
@@ -550,6 +558,7 @@ class Store(ContentMixin,MemoryMixin,DeliveryMixin,LearningMixin,ReviewWorkflowM
         record = c.execute("""WITH copies AS (
               SELECT document_id,scope,NULL AS heading,draft_text AS body_text,run_id,script_id,'revision' AS origin
               FROM feishu_revision_writes WHERE script_id=:sid AND run_id=:rid AND pending IS NULL AND draft_text!=''
+                AND (scope='document' OR scope LIKE 'article:%')
               UNION ALL
               SELECT document_id,scope,heading,body_text,run_id,script_id,'suggestion' AS origin
               FROM feishu_suggestion_sections WHERE script_id=:sid AND run_id=:rid AND pending IS NULL
@@ -603,13 +612,23 @@ class Store(ContentMixin,MemoryMixin,DeliveryMixin,LearningMixin,ReviewWorkflowM
         return dict(article=article,heading=record['heading'],text=record['body_text'])
 
     def create_run(self, script_id, mode, model, skill_ids=None, instruction='', feedback_round_id=None, dialogue=False, base_version_id=None, request_id=None, full_review=False,
-                   *, model_override=None, use_history=_DEFAULT_HISTORY, use_project_memory=True, chat_image_ids=None, vision_enabled=False):
+                   *, model_override=None, use_history=_DEFAULT_HISTORY, use_project_memory=True, chat_image_ids=None, vision_enabled=False,
+                   feishu_comment_selection=None):
         if mode not in ('review', 'pipeline'):
             raise ValidationError('未知执行方式')
         if use_history is _DEFAULT_HISTORY:
             use_history = dialogue
         if not isinstance(use_history,bool) or not isinstance(use_project_memory,bool):
             raise ValidationError('沿用对话和项目记忆选项须为是或否')
+        if feishu_comment_selection is not None:
+            selection = feishu_comment_selection
+            if (not dialogue or full_review or feedback_round_id or not isinstance(selection, dict)
+                    or not isinstance(selection.get('read_id'), str) or not 0 < len(selection['read_id']) <= 100
+                    or not isinstance(selection.get('ids'), list) or not 1 <= len(selection['ids']) <= 30
+                    or any(not isinstance(key, str) or not 0 < len(key) <= 200 for key in selection['ids'])
+                    or len(set(selection['ids'])) != len(selection['ids'])):
+                raise ValidationError('请从当前稿件选择飞书评论，每轮最多 30 条。单独审稿前请清除评论范围。')
+            use_history = False
         if chat_image_ids is None:
             chat_image_ids = []
         if (not isinstance(chat_image_ids, list) or len(chat_image_ids) > 24
@@ -626,6 +645,8 @@ class Store(ContentMixin,MemoryMixin,DeliveryMixin,LearningMixin,ReviewWorkflowM
                     payload.append(dict(model_override=model_override, use_history=use_history, use_project_memory=use_project_memory))
                 if chat_image_ids:
                     payload.append(dict(chat_image_ids=chat_image_ids))
+                if feishu_comment_selection is not None:
+                    payload.append(dict(feishu_comment_selection=feishu_comment_selection))
                 fingerprint = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
                 previous = c.execute('SELECT run_id, fingerprint FROM review_submissions WHERE request_id=?', (request_id,)).fetchone()
                 if previous:
@@ -651,6 +672,13 @@ class Store(ContentMixin,MemoryMixin,DeliveryMixin,LearningMixin,ReviewWorkflowM
                                notice='反馈轮次、拍摄基准或工作表送审范围已变化，此轮仅参考相同范围的历史审稿。')
             snap['agent_runtime'] = 'openai-agents'
             if base_version_id is not None and snap['version']['id']!=base_version_id:raise Conflict('稿件已有新版本，请刷新后再审核；补充要求仍保留在输入框中')
+            if feishu_comment_selection is not None:
+                from feishu_comment_locations import limit_to_selected_comments
+                read_id = context.get('source_read_id')
+                if read_id != feishu_comment_selection['read_id']:
+                    raise Conflict('飞书评论已更新，请重新选择本轮评论。')
+                limit_to_selected_comments(context, feishu_comment_selection, self._review_read(c, read_id),
+                                           snap['version']['package']['body'])
             if chat_image_ids:
                 if not dialogue or not vision_enabled:
                     raise ValidationError('请为当前对话选择支持识图的模型，并开启图片输入后再发送。')
@@ -844,7 +872,7 @@ class Store(ContentMixin,MemoryMixin,DeliveryMixin,LearningMixin,ReviewWorkflowM
         return item
 
     @staticmethod
-    def _show_dialogue_result(c, run):
+    def _show_dialogue_result(c, run, packages=None):
         snap = run['snapshot']
         if run['status'] == 'completed':
             if not run.get('older_messages') and not snap.get('context_erased') and not snap.get('legacy_private_reply') and Store._is_creator_feedback(c, run['id']):
@@ -862,7 +890,18 @@ class Store(ContentMixin,MemoryMixin,DeliveryMixin,LearningMixin,ReviewWorkflowM
             run['recovered_answer'] = answer
         else:
             return
-        run['dialogue_draft' if dialogue_rewrite(snap, run['mode']) else 'dialogue_answer'] = True
+        rewrite = dialogue_rewrite(snap, run['mode'])
+        if not rewrite and run['status'] == 'completed':
+            version = snap['version']
+            package = version.get('package') or (packages or {}).get(version['id']) or {}
+            source = package.get('source') or {}
+            if source.get('kind') == 'feishu' and not source.get('sheet_id') and not snap.get('context_erased'):
+                from annotation_drafts import whole_draft
+                reply = next((step['content'] for step in reversed(run['steps']) if step['stage'] == '审核对话'), '')
+                previous = snap.get('suggestion_followup')
+                rewrite = bool(whole_draft(snap.get('instruction') or '', reply, package.get('body') or '',
+                                          previous, context_article=snap.get('final_draft_article')))
+        run['dialogue_draft' if rewrite else 'dialogue_answer'] = True
 
     def run(self, run_id):
         with self.db() as c:
@@ -871,6 +910,7 @@ class Store(ContentMixin,MemoryMixin,DeliveryMixin,LearningMixin,ReviewWorkflowM
             item['steps'] = rows(c.execute('SELECT * FROM run_steps WHERE run_id=? ORDER BY created_at,rowid', (run_id,)))
             self.attach_run_activity(c, [item])
             self._show_dialogue_result(c, item)
+            attach_review_citations(item, item['steps'])
             return self.scope_run_memories(item)
 
     @staticmethod
@@ -913,11 +953,30 @@ class Store(ContentMixin,MemoryMixin,DeliveryMixin,LearningMixin,ReviewWorkflowM
 
     def add_step(self, run_id, stage, content):
         with self.db(True) as c:
-            c.execute('INSERT INTO run_steps VALUES (?,?,?,?,?)', (uid(), run_id, stage, content, now()))
+            c.execute("""INSERT INTO run_steps SELECT ?,?,?,?,? WHERE NOT EXISTS
+                      (SELECT 1 FROM runs WHERE id=? AND status='cancelled')""",
+                      (uid(), run_id, stage, content, now(), run_id))
+
+    def stop_dialogue(self, script_id, run_id):
+        with self.db(True) as c:
+            run = self.one(c, 'runs', run_id)
+            if run['script_id'] != script_id or not json.loads(run['snapshot']).get('dialogue'):
+                raise ValidationError('只能停止当前稿件的审稿对话。')
+            status = run['status']
+            if status in ('queued', 'running'):
+                status = 'cancelled'
+                c.execute("UPDATE runs SET status='cancelled',stage='已停止',finished_at=? WHERE id=?", (now(), run_id))
+                c.execute("""UPDATE learning_jobs SET status='cancelled',finished_at=?
+                             WHERE source_kind='run' AND source_id=? AND status IN ('queued','running')""",
+                          (now(), run_id))
+                self.event(c, run['project_id'], script_id, '已停止审稿对话', '本轮未纳入后续对话。', '用户')
+            return dict(id=run_id, status=status)
 
     def finish_run(self, run_id, error=None, output_version_id=None):
         with self.db(True) as c:
             item = self.one(c, 'runs', run_id)
+            if item['status'] == 'cancelled':
+                return
             c.execute('UPDATE runs SET status=?,stage=?,error=?,output_version_id=?,finished_at=? WHERE id=?',
                       ('failed' if error else 'completed', '执行失败' if error else '执行完成', error, output_version_id, now(), run_id))
             if not error and item['mode'] == 'review':
@@ -933,11 +992,12 @@ class Store(ContentMixin,MemoryMixin,DeliveryMixin,LearningMixin,ReviewWorkflowM
         for item in unfinished:
             self.finish_run(item['id'], '上次运行因工作台关闭而中断。已保留输入和执行记录，可重新运行。')
 
-    def _run_summaries(self, c, script_id, all_messages):
+    def _run_summaries(self, c, script_id, all_messages, packages):
         runs = rows(c.execute(f"""
             SELECT id,script_id,project_id,mode,status,stage,model,error,output_version_id,created_at,finished_at,
               json_object('version',json_object('id',json_extract(snapshot,'$.version.id'),'number',json_extract(snapshot,'$.version.number')),
                   'chat_images',json_extract(snapshot,'$.chat_images'),
+                  'selected_feishu_comment_count',CASE WHEN json_extract(snapshot,'$.review_workflow.selected_feishu_comments') THEN json_array_length(snapshot,'$.review_workflow.source_comments') END,
                   'requirements_current',({REVIEW_INPUT_MATCH}),
                   {DIALOGUE_CONTEXT_FIELDS},
                   'script',json_object('content_form_id',json_extract(snapshot,'$.script.content_form_id')),
@@ -950,8 +1010,8 @@ class Store(ContentMixin,MemoryMixin,DeliveryMixin,LearningMixin,ReviewWorkflowM
             run.update(steps=[],summary_only=True)
         for i,run in enumerate(runs):
             run['older_messages'] = i >= 20 and not all_messages
-            self._show_dialogue_result(c, run)
         self.attach_run_activity(c, [run for run in runs if not run['older_messages']])
+        citation_steps = defaultdict(list)
         for row in c.execute("""
             WITH recent AS (SELECT id FROM runs WHERE script_id=? ORDER BY created_at DESC,rowid DESC LIMIT 20)
             SELECT s.run_id,s.stage,s.created_at,
@@ -961,11 +1021,21 @@ class Store(ContentMixin,MemoryMixin,DeliveryMixin,LearningMixin,ReviewWorkflowM
                    WHEN s.stage IN ('审核报告','审核对话','AI 改稿','改稿复核') AND json_extract(r.snapshot,'$.legacy_private_reply')=1 THEN ?
                    ELSE s.content END AS content
             FROM run_steps s JOIN runs r ON r.id=s.run_id WHERE r.script_id=?
-              AND s.stage IN ('审核报告','审核对话','AI 改稿','改稿复核','AI 执行信息','审稿经验检索')
+              AND (s.stage IN ('审核报告','审核对话','AI 改稿','改稿复核','AI 执行信息','AI 分级执行信息','AI 精简执行信息','审稿经验检索')
+                   OR (r.status='completed' AND s.stage IN ('审稿结构化结果','项目规则核对')
+                       AND COALESCE(json_extract(r.snapshot,'$.context_erased'),0)=0
+                       AND COALESCE(json_extract(r.snapshot,'$.legacy_private_reply'),0)=0))
               AND (? OR r.id IN (SELECT id FROM recent) OR s.stage IN ('AI 执行信息','审稿经验检索'))
             ORDER BY s.created_at,s.rowid
         """, (script_id,PRIVATE_REPLY_NOTICE,script_id,all_messages)):
-            by_id[row['run_id']]['steps'].append(dict(row))
+            if row['stage'] in ('审稿结构化结果','项目规则核对'):
+                citation_steps[row['run_id']].append(dict(row))
+            else:
+                by_id[row['run_id']]['steps'].append(dict(row))
+        for run in runs:
+            self._show_dialogue_result(c, run, packages)
+            if run['id'] in citation_steps:
+                attach_review_citations(run, run['steps']+citation_steps[run['id']])
         return runs
 
     def script(self, script_id, compact=False, all_messages=False):
@@ -986,7 +1056,8 @@ class Store(ContentMixin,MemoryMixin,DeliveryMixin,LearningMixin,ReviewWorkflowM
             script['events'] = rows(c.execute('SELECT * FROM events WHERE script_id=? ORDER BY created_at DESC,rowid DESC', (script_id,)))
             if compact:
                 closed = bool(script.get('archived_at')) or script['status'] == 'approved'
-                script['runs'] = self._run_summaries(c, script_id, all_messages or closed)
+                script['runs'] = self._run_summaries(c, script_id, all_messages or closed,
+                                                    {v['id']: v['package'] for v in script['versions']})
                 # Older workspaces retained explicit choices only in submitted reviews.
                 script['manual_skill_ids'] = self._saved_skill_ids(c, script_id)
                 script['last_manual_skill_ids'] = (script['manual_skill_ids'] if script['manual_skill_ids'] is not None

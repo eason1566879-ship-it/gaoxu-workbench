@@ -12,6 +12,7 @@ from email.message import Message
 
 from agent import NoRedirect
 from domain import ValidationError
+from feishu_comment_locations import has_comment_ids
 from media import image_preview
 
 API = 'https://open.feishu.cn/open-apis'
@@ -56,7 +57,7 @@ def download_media(file_token, document_id, token):
         raise ValidationError('图片下载暂时中断，请重新读取') from None
 
 
-def read_doc_images(reader, document_id, token, *, observed_blocks=None):
+def read_doc_images(reader, document_id, token, *, observed_blocks=None, comment_blocks=None):
     images, errors, blocks, seen = [], [], [], set()
     auth_required = False
     page = ''; total = None
@@ -72,6 +73,8 @@ def read_doc_images(reader, document_id, token, *, observed_blocks=None):
                     key = block.get('block_id')
                     if key in observed_blocks:
                         observed_blocks[key] = block
+            if comment_blocks is not None:
+                comment_blocks.extend(block for block in data['items'] if has_comment_ids(block))
             blocks.extend(b for b in data['items'] if b.get('block_type') == 27)
             if not data['has_more']: break
             page = data.get('page_token')
@@ -80,6 +83,8 @@ def read_doc_images(reader, document_id, token, *, observed_blocks=None):
         else: raise ValidationError('文档块过多，请拆分后读取')
         total = len(blocks)
     except ValidationError as error:
+        if comment_blocks is not None:
+            comment_blocks.clear()
         if observed_blocks:
             raise ValidationError('暂时无法核对已写回的飞书修订，请重新更新。') from error
         return dict(images=[], image_total=None, image_errors=[str(error)])

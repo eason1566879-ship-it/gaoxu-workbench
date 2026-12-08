@@ -57,6 +57,7 @@ def review_contract_prompt():
             'requirement是违反当前适用的明确要求；fact_conflict是两处证据直接矛盾；缺信息用uncertain，表达偏好用style。'
             'evidence必须指向当前稿件或本轮实际图片；basis仅引用提供的来源目录。文字quote必须逐字存在于来源text；'
             '引用中的source_id一律复制review_sources里该条目的id。正文问题尽量从同一段逐字摘取能定位的原句；'
+            '如果某条意见具体参考了历史卡审案例，basis可附上kind=case的目录ID和retrieved_cases对应字段的原话。历史案例只作参考，不能证明本稿的问题必改。'
             '指出缺失内容时，若有自然的补充位置，摘取那里的现有原句。不要把拟增文字当作原句。'
             'material目录项可能省略text，此时按source_path从context.note_package或context.approved_script读取原文，省略text不代表该字段为空。'
             '只有来源text确为空的稿件字段可用空quote。图片quote写可辨认文字或视觉观察，由独立核查实际图片，不能把观察当已证实事实。'
@@ -140,7 +141,8 @@ def dialogue_reading(snapshot, mode):
 def dialogue_free_response(snapshot, mode):
     if not _ordinary_dialogue(snapshot, mode) or snapshot.get('feedback_round') or snapshot.get('feedback_round_id'):
         return False
-    return not _REVIEW_OR_HANDOFF.search(snapshot.get('instruction') or '')
+    return bool(snapshot.get('selected_feishu_comments') or (snapshot.get('review_workflow') or {}).get('selected_feishu_comments')
+                or not _REVIEW_OR_HANDOFF.search(snapshot.get('instruction') or ''))
 
 
 def dialogue_answer_request(snapshot, mode):
@@ -349,10 +351,16 @@ def assess_review(envelope, sources, provider, images=None):
     candidates, referenced = [], set()
     for item in validated['items']:
         evidence, bad_evidence = _checked_refs(item['evidence'], catalog, actual_images, current=True)
-        basis, bad_basis = _checked_refs(item['basis'], catalog, actual_images, requirement=item['nature'] == 'requirement')
+        case_refs = [ref for ref in item['basis'] if catalog.get(ref['source_id'], {}).get('kind') == 'case']
+        cases = [dict(ref, label=catalog[ref['source_id']]['label']) for ref in case_refs
+                 if ref['quote'].strip() and ref['quote'] in catalog[ref['source_id']]['text']]
+        direct = [ref for ref in item['basis'] if ref not in case_refs]
+        basis, bad_basis = _checked_refs(direct, catalog, actual_images, requirement=item['nature'] == 'requirement')
         item.update(decision='optional' if item['nature'] == 'style' else 'verify',
                     verdict_reason='表达优化建议。' if item['nature'] == 'style' else '尚未取得足以判为必改的依据。',
                     verified_evidence=evidence, verified_basis=basis)
+        if cases:
+            item['verified_cases'] = cases
         distinct = any((e['source_id'], e['quote']) != (b['source_id'], b['quote']) for e in evidence for b in basis)
         eligible = (item['nature'] in ('requirement', 'fact_conflict') and evidence and basis
                     and not bad_evidence and not bad_basis and (item['nature'] != 'fact_conflict' or distinct))
@@ -361,6 +369,7 @@ def assess_review(envelope, sources, provider, images=None):
         if eligible:
             candidate = {key: item[key] for key in _ITEM_FIELDS}
             candidate['evidence'] = [dict(source_id=r['source_id'], quote=r['quote']) for r in evidence]
+            candidate['basis'] = direct
             candidates.append(candidate)
             referenced.update(ref['source_id'] for ref in evidence + basis)
     if not candidates:
@@ -409,7 +418,7 @@ def _render_items(items, lines, show_grades):
             separator = '' if text.endswith(('。','！','？','；')) else '；'
             text += f"{separator}依据：{basis[0]['label']}「{basis[0]['quote']}」"
         separator = '' if text.endswith(('。','！','？','；')) else '；'
-        lines.append(_review_line(len(lines)+1, decision, text + separator + item['action'], show_grades))
+        lines.append((_review_line(len(lines)+1, decision, text + separator + item['action'], show_grades), [item]))
 
 
 def render_review(envelope, *, show_grades=True):
@@ -417,7 +426,7 @@ def render_review(envelope, *, show_grades=True):
         return envelope['answer']
     lines = []
     _render_items(envelope['items'], lines, show_grades)
-    return '\n'.join(lines) if lines else '本轮未列出需修改或核实的问题。'
+    return '\n'.join(text for text, _ in lines) if lines else '本轮未列出需修改或核实的问题。'
 
 
 def _requested_grades(instruction):
@@ -433,15 +442,19 @@ def render_chat_review(envelope, instruction='', conflict_ids=()):
     """Only the chat view is summarized. Rewrite, citations and approvals keep all rows."""
     if envelope['kind'] == 'answer':
         return envelope['answer']
+    lines = _chat_review_lines(envelope, instruction, conflict_ids)
+    return '\n'.join(text for text, _ in lines) if lines else '本轮未列出需修改或核实的问题。'
+
+
+def _chat_review_lines(envelope, instruction, conflict_ids):
     show_grades = _requested_grades(instruction)
-    if re.search(r'逐[项条一]|全面|详[细尽]|完整|全部|所有问题', instruction):
-        return render_review(envelope, show_grades=show_grades)
-    items = envelope['items']
-    if not items:
-        return render_review(envelope)
     lines = []
-    for decision, text in grouped_rule_lines(item for item in items if item.get('rule_kind')):
-        lines.append(_review_line(len(lines)+1, decision, text, show_grades))
+    items = envelope['items']
+    if re.search(r'逐[项条一]|全面|详[细尽]|完整|全部|所有问题', instruction):
+        _render_items(items, lines, show_grades)
+        return lines
+    for decision, text, group in grouped_rule_lines(item for item in items if item.get('rule_kind')):
+        lines.append((_review_line(len(lines)+1, decision, text, show_grades), group))
     prose = [item for item in items if not item.get('rule_kind')]
     available = max(1, 3 - len(lines))
     # Explicitly asking for a number of points already constrains the model's response.
@@ -456,6 +469,53 @@ def render_chat_review(envelope, instruction='', conflict_ids=()):
         for item in ranked[:available]:
             text = ((item['location'] + '：' if item['location'] else '') +
                     f"{item['observation'].rstrip('。')}。{item['action']}")
-            lines.append(_review_line(len(lines)+1, item.get('decision','verify'), text, show_grades))
-        lines.append(f'另有 {len(prose)-available} 条意见，可在「本次依据」中查看。')
-    return '\n'.join(lines)
+            lines.append((_review_line(len(lines)+1, item.get('decision','verify'), text, show_grades), [item]))
+        lines.append((f'另有 {len(prose)-available} 条意见，可在「本次依据」中查看。', []))
+    return lines
+
+
+def review_item_citations(items):
+    citations = []
+    for label, field in (('引用依据', 'verified_basis'), ('参考案例', 'verified_cases'), ('稿件原句', 'verified_evidence')):
+        for item in items:
+            for ref in item.get(field, []):
+                if not isinstance(ref, dict) or not all(isinstance(ref.get(key), str) for key in ('label', 'quote')):
+                    continue
+                quote = ref['quote']
+                if not quote.strip():
+                    continue
+                category = '图片观察' if ref.get('source_id', '').startswith('image:') else label
+                citation = dict(category=category, label=ref['label'], quote=quote)
+                if category == '稿件原句' and ref.get('source_id'):
+                    citation['source_id'] = ref['source_id']
+                if citation not in citations:
+                    citations.append(citation)
+    return citations
+
+
+def attach_review_citations(run, steps):
+    """Tie verified excerpts to the exact lines of the saved reply."""
+    snapshot = run['snapshot']
+    if run['status'] != 'completed' or snapshot.get('context_erased') or snapshot.get('legacy_private_reply'):
+        return
+    fields = {step['stage']:step['content'] for step in steps}
+    try:
+        envelope = json.loads(fields.get('审稿结构化结果', '{}'))
+        if envelope.get('kind') != 'review' or not envelope.get('items'):
+            return
+        checks = json.loads(fields.get('项目规则核对', '{}'))
+        conflicts = {row['item_id'] for row in checks.get('judgment', []) if row.get('status') == 'conflict' and row.get('item_id')}
+        lines = _chat_review_lines(envelope, snapshot.get('instruction') or '', conflicts)
+        answer = fields.get('审核对话') or fields.get('审核报告')
+        if answer != '\n'.join(text for text, _ in lines):
+            return
+        anchors, line = [], 0
+        for text, items in lines:
+            citations = review_item_citations(items)
+            if citations:
+                anchors.append(dict(line=line, lines=text.count('\n')+1, citations=citations))
+            line += text.count('\n')+1
+        if anchors:
+            run['review_citations'] = anchors
+    except (ValueError, TypeError, AttributeError, KeyError):
+        return

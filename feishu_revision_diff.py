@@ -3,12 +3,13 @@ from copy import deepcopy
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 import re
-from annotation_drafts import _ARTICLE, _METADATA, _field, article_bounds
+from annotation_drafts import _ARTICLE, _METADATA, _field, article_bounds, split_draft_materials
 
 
 _TEXT_KINDS = ('text', 'bullet', 'ordered', 'quote', 'todo', *(f'heading{i}' for i in range(1, 10)))
 _FIELD_ORDER = ('标题', '正文', '话题')
 _OPAQUE = '\ufffc'
+DOCX_RED_TEXT = 1
 
 
 class CannotAlign(ValueError):
@@ -84,9 +85,9 @@ def _scope_lines(lines, article):
 def _publication_field(line):
     label, value = _field(line)
     if not label:
-        tags = re.fullmatch(r'(?:必备(?:话题|标签)?|必带(?:话题|标签))\s*[:：]\s*([#＃].+)', line)
+        tags = re.fullmatch(r'(?:必备(?:话题|标签)?|必带(?:话题|标签))\s*[:：]\s*([#＃].+)?', line)
         if tags:
-            return '话题', tags[1]
+            return '话题', tags[1] or ''
     return label, value
 
 
@@ -96,15 +97,22 @@ def _template_fields(lines):
     fields = [_publication_field(value) for value in values]
     titles = [i for i, (label, _) in enumerate(fields) if label == '标题']
     bodies = [i for i, (label, _) in enumerate(fields) if label == '正文']
-    if len(titles) != 1 or len(bodies) != 1 or titles[0] >= bodies[0]:
+    if not titles or len(bodies) != 1 or titles[0] >= bodies[0]:
         return None
     title, body = titles[0], bodies[0]
+    first_body = next((i for i in range(body+1,len(lines)) if values[i]), None)
+    # Earlier writebacks can leave the outer title placeholder empty and put
+    # the active title on the first line under 正文. Accept that exact shape.
+    inline_title = (len(titles) == 2 and titles[1] == first_body and fields[titles[1]][1]
+                    and not fields[title][1] and not fields[body][1] and not any(values[title+1:body]))
+    if len(titles) != 1 and not inline_title:
+        return None
     # A plain "初稿" may be part of the text. Only recognize the trailing artwork
     # section after a terminal run of tags and a matching section heading.
     end = len(lines)
     last = ''
     for i in range(body + 1, len(lines)):
-        if not values[i]:
+        if not values[i] or fields[i] == ('话题',''):
             continue
         if (values[i].rstrip('：:') in ('初稿', '封面/配图', '封面／配图', '配图参考', '封面参考')
                 and (last.startswith(('#','＃')) or _publication_field(last)[0] == '话题')):
@@ -125,7 +133,8 @@ def _template_fields(lines):
             raise CannotAlign('标题区包含其他资料，无法确定备选标题范围。')
         options.append(Line(line.block,line.offset + line.value.index(text),text,line.zone))
     result = _fields(lines[body:end])
-    result['标题'] = options
+    if not inline_title:
+        result['标题'] = options
     return result, end < len(lines)
 
 
@@ -195,12 +204,12 @@ def _split_extras(lines, left, right):
     return max(range(len(scores)),key=lambda i:(scores[i],i))
 
 
-def _align(old, new):
+def _align_groups(old, new):
     """Monotone paragraph alignment; insertions between anchors keep final-draft order."""
     old_text = [x.value for x in old]
     new_text = [x.value for x in new]
     if old_text == new_text:
-        return old_text
+        return [[index] for index in range(len(old))]
     # Exact unchanged paragraphs partition the common (often long) case first.
     mapping = [[] for _ in old]
     for kind,i,j,k,l in SequenceMatcher(None, old_text, new_text, autojunk=False).get_opcodes():
@@ -266,8 +275,12 @@ def _align(old, new):
                 pa,pb = a,b
     if [index for group in mapping for index in group] != list(range(len(new))):
         raise CannotAlign('最终稿的段落顺序无法对齐，请重新生成最终稿。')
-    return [''.join(('\n'*(1+new[idx].blank_before) if p else '')+new_text[idx]
-                    for p,idx in enumerate(group)) for group in mapping]
+    return mapping
+
+
+def _align(old, new):
+    return [''.join(('\n'*(1+new[idx].blank_before) if p else '')+new[idx].value
+                    for p,idx in enumerate(group)) for group in _align_groups(old, new)]
 
 
 def _diff(old, new):
@@ -295,7 +308,65 @@ def _diff(old, new):
     return [(kind,value) for kind,value in parts if value]
 
 
-def _render(elements, edits):
+def editable_revision_parts(document, blocks, article, text):
+    """Compare publication fields in the live original with their editable draft text."""
+    live, elements, _ = _read_blocks(document, blocks, set())
+    scope = _scope_lines(live, article)
+    return publication_revision_parts(scope, text, elements)
+
+
+def publication_revision_parts(scope, text, elements=None):
+    elements = elements or {}
+    template = _template_fields(scope)
+    source = template[0] if template else _fields(scope)
+    lines, offset = [], 0
+    publication, _ = split_draft_materials(text)
+    for line in publication.splitlines(keepends=True):
+        lines.append(Line('', offset, line.rstrip('\r\n')))
+        offset += len(line)
+    draft = _fields(lines, final_copy=True)
+    titles = source['标题']
+    if len(titles) > 1:
+        active = [title for title in titles if title.block not in elements
+                  or not _struck_option(title, elements[title.block])]
+        # The write plan preserves multiple choices and adds a new option beside them.
+        proposed = draft['标题'][0].value if draft['标题'] else ''
+        source['标题'] = [title for title in active if title.value == proposed][:1] if len(active) > 1 else active
+    spans = []
+    for field in _FIELD_ORDER:
+        wanted, before = draft[field], source[field]
+        if not wanted:
+            if field == '话题' and before:
+                spans.append((len(publication), 0, [('delete', '\n' + '\n'.join(line.value for line in before))]))
+            continue
+        # The write plan assigns draft lines to the original paragraphs. Use
+        # that same direction so a paragraph split across lines stays one diff.
+        groups = _align_groups(before, wanted) if before else [list(range(len(wanted)))]
+        originals = [line.value for line in before] if before else ['']
+        cursor = wanted[0].offset
+        for original, indexes in zip(originals, groups):
+            if not indexes:
+                deleted = original+'\n' if cursor == wanted[0].offset else '\n'+original
+                spans.append((cursor, 0, [('delete', deleted)]))
+                continue
+            group = [wanted[index] for index in indexes]
+            start = group[0].offset
+            cursor = group[-1].offset + len(group[-1].value)
+            if any(text[left.offset+len(left.value):right.offset].strip() for left, right in zip(group, group[1:])):
+                raise CannotAlign('改稿标签穿插在同一段改动中，无法把增删标记放到对应位置。')
+            revised = text[start:cursor]
+            if original != revised:
+                spans.append((start, len(revised), _diff(original, revised)))
+    parts, cursor = [], 0
+    for start, length, diff in sorted(spans, key=lambda span: (span[0], span[1])):
+        parts.append(dict(kind='equal', text=text[cursor:start]))
+        parts.extend(dict(kind=kind, text=value) for kind, value in diff)
+        cursor = start + length
+    parts.append(dict(kind='equal', text=text[cursor:]))
+    return [part for part in parts if part['text']]
+
+
+def _render(elements, edits, *, red_insertions=False):
     raw = ''.join(e['text_run']['content'] for e in elements)
     parts, marked, accepted = [], [], []
     pos=0
@@ -330,8 +401,11 @@ def _render(elements, edits):
         for kind,value in _diff(old,new):
             if kind=='insert':
                 add(kind,value)
-                marked.append(dict(text_run=dict(content='（'+value+'）',text_element_style=dict(text_color=1))))
-                accepted.append(dict(text_run=dict(content=value)))
+                marked.append(dict(text_run=dict(content='（'+value+'）',text_element_style=dict(text_color=DOCX_RED_TEXT))))
+                run = dict(content=value)
+                if red_insertions:
+                    run['text_element_style'] = dict(text_color=DOCX_RED_TEXT)
+                accepted.append(dict(text_run=run))
             else:
                 original(pos,pos+len(value),kind)
                 pos+=len(value)
@@ -351,7 +425,7 @@ def _struck_option(option, elements):
     return True
 
 
-def plan_revisions(document, blocks, article, draft_text, source_body, excluded_ids=()):
+def plan_revisions(document, blocks, article, draft_text, source_body, excluded_ids=(), *, red_insertions=False):
     result = dict(mode='blocked',reason='',requests=[],rows=[],count=0,covered=[],accepted={})
     try:
         live, elements, title = _read_blocks(document, blocks, set(excluded_ids))
@@ -364,12 +438,13 @@ def plan_revisions(document, blocks, article, draft_text, source_body, excluded_
             raise CannotAlign('飞书文档的标题、正文或配图区已经变化，请更新原稿后重新预览。')
         refs = template[0] if template else _fields(live_scope)
         expected = captured[0] if captured else _fields(frozen_scope)
-        wanted = _fields([Line('',0,s) for s in draft_text.splitlines()], final_copy=True)
+        publication, _ = split_draft_materials(draft_text)
+        wanted = _fields([Line('',0,s) for s in publication.splitlines()], final_copy=True)
         for name in _FIELD_ORDER:
             if [r.value for r in refs[name]] != [r.value for r in expected[name]]:
-                raise CannotAlign('飞书原文与本轮使用的稿件已有差异，请从飞书读取最新稿件后再生成最终稿。')
+                raise CannotAlign('飞书原文与本轮使用的稿件已有差异，请先从飞书更新原稿。')
         if not refs['正文'] or not wanted['正文'] or (refs['标题'] and not wanted['标题']):
-            raise CannotAlign('需要一份与原稿对应的完整最终稿。')
+            raise CannotAlign('需要一份与原稿对应的完整改稿。')
         if len(wanted['标题'])>1 or (len(refs['标题'])>1 and not template):
             raise CannotAlign('稿件含多个标题，无法确定本轮改写的范围。')
         edits = {}
@@ -377,6 +452,8 @@ def plan_revisions(document, blocks, article, draft_text, source_body, excluded_
         notices = []
         if template and template[1]:
             notices.append('只修订标题、正文和话题，文末的制作资料保留原样。')
+        if publication != draft_text:
+            notices.append('改稿里的配图清单随完整建议版保留。')
         for name in _FIELD_ORDER:
             if name == '标题' and len(refs[name]) > 1:
                 options = refs[name]
@@ -421,14 +498,13 @@ def plan_revisions(document, blocks, article, draft_text, source_body, excluded_
         for key in edits:
             for elm in elements[key]:
                 style = elm['text_run'].get('text_element_style') or {}
-                if style.get('strikethrough') or style.get('background_color')==8 or (
-                    style.get('text_color')==1 and '（' in elm['text_run']['content']):
+                if style.get('strikethrough') or style.get('background_color')==8:
                     raise CannotAlign('原文中还有未经核对的修订标记，请先在飞书核对，或写为独立建议稿。')
         rows,requests,accepted = [],[],{}
         for key,runs in elements.items():
             if key not in edits:
                 continue
-            parts,marked,clean = _render(runs,edits[key])
+            parts,marked,clean = _render(runs,edits[key],red_insertions=red_insertions)
             rows.append(dict(block_id=key,segments=parts))
             requests.append(dict(block_id=key,update_text_elements=dict(elements=marked)))
             accepted[key]=clean

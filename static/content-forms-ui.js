@@ -43,18 +43,19 @@ function contentFormsPanel(projectId,scripts){
   return custom?`<div class="content-form-folder ${active?'selected':''}">${choose}${button(icon('edit'),'content-form-edit','content-form-edit-button',`data-id="${esc(f.id)}" aria-label="重命名或编辑内容形式：${esc(f.name)}" title="重命名 / 编辑要求"`)}</div>`:choose;
  }).join('');
  const description=current?`<div class="content-form-brief"><strong>${esc(current.name)} · 专属要求</strong><p>${esc(current.brief||'可选填这组稿件的具体约定，例如开场场景、时长或必须保留的表达。')}</p><small>本组具体要求自动用于同组稿件；通用审稿方法在 Skills 中维护，无需重复填写。</small></div>`:!forms.length?'<p class="content-forms-empty">先新建「剧情」「测评」等内容形式，再从稿件行末的「⋯ → 移动到…」归类。</p>':selected==='unclassified'?'<p class="content-forms-empty">从稿件行末的「⋯ → 移动到…」选择内容形式。</p>':'';
- return `<section class="panel content-forms-panel"><div class="panel-head"><div><h2>内容形式</h2><p class="field-help">同一项目内，按不同内容方向归档与审稿。</p></div><div class="content-forms-actions">${typeof styleReferenceEntry==='function'?styleReferenceEntry(projectId,current?{formId:current.id}:{}):''}${button(icon('plus')+'新建内容形式','content-form-new','',`data-project="${projectId}"`)}</div></div><nav class="content-form-folders" aria-label="内容形式分组">${folders}</nav>${description}</section>`;
+ const samples=typeof styleReferenceEntry==='function'?styleReferenceEntry(projectId,current?{formId:current.id}:{},true):'';
+ return `<section class="project-content-tools" aria-label="内容形式与认可样稿">
+ <div class="project-content-filters"><div class="project-content-heading"><h2>内容形式</h2>${button(icon('plus')+'新建内容形式','content-form-new','ghost',`data-project="${esc(projectId)}"`)}</div>
+ <nav class="content-form-folders" aria-label="按内容形式筛选稿件">${folders}</nav></div>
+ ${samples? `<div class="project-content-samples">${samples}<small>${current?`「${esc(current.name)}」的审稿参考`:'供本项目后续审稿参考'}</small></div>`:''}
+ ${description}</section>`;
 }
 const FormsTaskPanel=taskPanel;
 taskPanel=(scripts,project=false)=>{
  if(!project)return FormsTaskPanel(scripts,false);
  const id=route().id,forms=contentFormsPanel(id,scripts);
- if(!(S.scripts||[]).some(s=>s.project_id===id))return '<details class="empty-project-options"><summary>管理内容形式与样稿</summary>'+forms+'</details>';
- const selected=selectedContentForm(id);
- const formName=projectContentForms(id).find(f=>f.id===selected)?.name||'未分类';
- const summary=selected==='all'?'内容形式与样稿':'内容形式 · '+formName;
- const groups=`<details class="empty-project-options" ${selected==='all'?'':'open'}><summary>${esc(summary)}</summary>${forms}</details>`;
- return FormsTaskPanel(formFilteredScripts(scripts,id),true)+groups;
+ if(!(S.scripts||[]).some(s=>s.project_id===id))return forms;
+ return forms+FormsTaskPanel(formFilteredScripts(scripts,id),true);
 };
 const FormsScriptTable=scriptTable;
 scriptTable=scripts=>{
@@ -83,18 +84,6 @@ reviewIntake=(mode,isNew=false)=>{
  FormsIntake(mode,isNew);if($('#modal-form')?.dataset.kind!=='review-intake'||!$('#script-project'))return;
  const pid=$('#script-project').value,selected=selectedContentForm(pid);
  $('#intake-extra-fields')?.insertAdjacentHTML('beforeend',intakeContentFormField(pid,['all','unclassified'].includes(selected)?'':selected));
-};
-const FormsEditor=editorView;
-const FormsPageActions=workflowPanel;
-workflowPanel=()=>{
- const actions=FormsPageActions();
- if(detail.content_form)return actions;
- return actions.replace('<div class="workflow-page-menu">','<div class="workflow-page-menu">'+button('设置内容形式','content-form-assign','ghost'));
-};
-editorView=()=>{
- const html=FormsEditor(),form=detail.content_form;
- if(!form)return html;
- return html.replace('</p></div><div class="review-heading-actions">',`${button(esc(form.name),'content-form-assign','ghost content-form-tag','title="设置这份稿件的内容形式"')}</p></div><div class="review-heading-actions">`);
 };
 const FormsHandoffContext=handoffContext;
 handoffContext=()=>FormsHandoffContext().replace('</details>',`${detail.content_form?`<h3>内容形式 · ${esc(detail.content_form.name)}</h3><p>${esc(detail.content_form.brief||'尚未填写专属要求')}</p>${button('编辑形式要求','content-form-edit','ghost',`data-id="${detail.content_form.id}"`)}`:'<p class="field-help">尚未分类，仅加载项目通用要求。可在稿件标题下选择内容形式。</p>'}</details>`);

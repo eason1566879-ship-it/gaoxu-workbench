@@ -25,7 +25,7 @@ class ScriptReaderMixin:
         from feishu_images import download_media
         return download_media(file_token, document_id, token)
 
-    def read_script(self, url, identity='user', sheet_id='', cell_range='', *, revision_receipts=None, include_layout=True, case_rows=False):
+    def read_script(self, url, identity='user', sheet_id='', cell_range='', *, revision_receipts=None, include_layout=True, case_rows=False, include_comment_blocks=False):
         from delivery import document_link
         clean_url, kind, file_token = document_link(url)
         if not self.vault.get('script_enabled'):
@@ -49,7 +49,10 @@ class ScriptReaderMixin:
             from feishu_images import read_doc_images
             receipts = (revision_receipts or {}).get(file_token, {})
             observed = dict.fromkeys(receipts)
-            media = read_doc_images(self, file_token, token, observed_blocks=observed)
+            comment_blocks = [] if include_comment_blocks else None
+            media = read_doc_images(self, file_token, token, observed_blocks=observed, comment_blocks=comment_blocks)
+            if comment_blocks is not None:
+                media['comment_blocks'] = comment_blocks
             if receipts:
                 from feishu_revision_service import clean_read_revisions
                 content = clean_read_revisions(content, receipts, observed)

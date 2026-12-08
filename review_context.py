@@ -36,7 +36,8 @@ def reference_revision(c,snap):
 
 def turn_scope(c,snap):
     if (not snap.get('dialogue') or snap.get('full_review') or snap.get('feedback_round') or
-            snap.get('chat_images') or snap.get('suggestion_followup')):
+            snap.get('chat_images') or snap.get('suggestion_followup') or
+            (snap.get('review_workflow') or {}).get('selected_feishu_comments')):
         return 'full'
     task=snap['instruction'].strip()
     if _LOOKUP.search(task) and not _WORK.search(task) and not re.search(r'类似|刚才|上面|上一轮',task):

@@ -165,6 +165,38 @@ def _reply_text(line):
     return re.sub(r'^#{1,6}\s+', '', line.strip()).replace('**', '').replace('__', '').strip()
 
 
+_PRODUCTION_HEADING = re.compile(r'(?:配图|封面|图片)(?:压字|文案)?(?:同步)?(?:修改|替换|调整|建议)(?:清单|对照表|表)?'
+                                 r'|配图压字|封面[/／与和]配图')
+_ADVICE_HEADINGS = {'编辑建议', '发布建议', '修改建议', '拍摄建议'}
+_DRAFT_TAG_LINE = re.compile(r'^(?:(?:话题标签|发布话题|话题|标签|必备(?:话题|标签)?|必带(?:话题|标签)?)\s*[:：]\s*)?[#＃][^#＃\s]')
+_TABLE_DIVIDER_CELL = re.compile(r':?-{3,}:?')
+
+
+def split_draft_materials(text):
+    """Recognize a separate editorial section, leaving ordinary prose and authored tables intact."""
+    lines = text.splitlines(keepends=True)
+    offset = 0
+    previous = ''
+    for i, line in enumerate(lines):
+        heading = _reply_text(line).rstrip('：:').strip()
+        if heading == '编辑建议（不写入正文）':
+            break
+        if _PRODUCTION_HEADING.fullmatch(heading) or heading in _ADVICE_HEADINGS:
+            following = (row.strip() for row in lines[i+1:] if row.strip())
+            header, divider = next(following, ''), next(following, '')
+            cells = divider.strip('|').split('|')
+            table = '|' in header and len(cells) > 1 and all(_TABLE_DIVIDER_CELL.fullmatch(cell.strip()) for cell in cells)
+            labelled_list = re.match(r'^\s*(?:#{1,6}\s+|\*\*)', line) and re.match(r'(?:[-*]|\d+[.、])\s*\S', header)
+            if previous and header and (table or _DRAFT_TAG_LINE.match(previous) or labelled_list):
+                break
+        if heading:
+            previous = _reply_text(line)
+        offset += len(line)
+    else:
+        return text, ''
+    return text[:offset].rstrip(), text[offset:].strip()
+
+
 def article_bounds(body, article):
     """Locate one original manuscript in a snapshot stripped of managed suggestion blocks."""
     markers = _article_markers(body)
@@ -290,10 +322,10 @@ _OPTIONS = re.compile(r'(?:[多几两二三四五六2-9]|不同)\s*(?:个|份|�
                       r'给.{0,8}备选')
 _OPTION_HEADING = re.compile(r'^(?:[（(【]?)(?:(?:版本|方案|写法|备选|选项)\s*[一二三四五12345A-E]|'
                              r'第[一二三四五12345]版|[A-E]版)(?=\s|[:：、.)）】|｜·]|$)', re.I)
-_EXPLANATION = re.compile(r'^(?:这(?:一|个)?(?:稿|版|次).{0,6}(?:改了什么|动了什么|修改说明|调整说明|改动)|'
+_EXPLANATION = re.compile(r'^(?:这(?:一|个)?(?:稿|版|次).{0,6}(?:改了什么|调了什么|动了什么|修改说明|调整说明|改动)|'
                           r'(?:修改|改动|改稿|改写|调整|优化)(?:了什么|点|内容对照|说明|思路|理由|依据|对比|清单)|'
                           r'(?:以下|还有|有)?(?:[一二两三四五六七八九十\d]+[处点项条个])?(?:待|需(?:要)?(?:你)?)(?:确认|补充|核实|核对|补)|'
-                          r'补充说明|写作说明|为什么(?:这样|这么)改|自查(?:说明|结果)|如果你(?:需要|愿意|想)|'
+                          r'(?:[一二两三四五六七八九十\d]+[处点项条个])?顺带提醒|补充说明|写作说明|为什么(?:这样|这么)改|自查(?:说明|结果)|如果你(?:需要|愿意|想)|'
                           r'以上(?:是|就是)(?:我|这|本|改)|备选标题)')
 _EDITORIAL_HEADING = re.compile(r'说明|改动|改了什么|动了什么|待确认|需要.{0,6}(?:确认|核实|补充)|'
                                 r'核对项|自查|调整点|调整清单|修改清单|风险提示|为什么这样写')
@@ -357,7 +389,7 @@ def _copy_parts(reply):
         return None
     text = '\n'.join(copy).strip()
     fields = _source_fields(text)
-    return text, fields, named, wrapped
+    return text, fields, named, wrapped, labels
 
 
 def _retains_prior_copy(current, previous, instruction=''):
@@ -421,7 +453,8 @@ def whole_draft(instruction, reply, body, previous_draft=None, *, context_articl
     if _MULTIPLE.search(instruction) or _OPTIONS.search(instruction):
         return None
     final = final_draft_request(instruction)
-    if not final and re.search(r'分析|评估|点评|解读|解释|怎么改|如何改|(?:给|提).{0,3}(?:修改)?建议|先.{0,6}(?:思路|方案)', instruction):
+    if not final and re.search(r'分析|评估|点评|解读|解释|怎么改|如何改|(?:给|提).{0,3}(?:修改)?建议|先.{0,6}(?:思路|方案)|'
+                               r'(?:不要|不用|不必|先别|无需|先不)(?:改写|改稿|修改|重写|润色|出稿)(?=[。！!\s]*$)', instruction):
         return None
     has_prior = (isinstance(previous_draft, dict) and 'article' in previous_draft
                  and isinstance(previous_draft.get('text'), str) and bool(previous_draft['text'].strip()))
@@ -430,12 +463,16 @@ def whole_draft(instruction, reply, body, previous_draft=None, *, context_articl
     local = bool(_PART_REQUEST.search(instruction)) and not full
     full = full or (comment_edit and not local)
     edit = final or comment_edit or bool(_EDIT_REQUEST.search(instruction))
-    if (local and not has_prior) or (not edit and not (has_prior and _FOLLOWUP.search(instruction))):
+    if local and not has_prior:
         return None
-    parts = _copy_parts(reply)
+    publication, appendix = split_draft_materials(reply)
+    parts = _copy_parts(publication)
     if not parts:
         return None
-    text, fields, named, wrapped = parts
+    text, fields, named, wrapped, labels = parts
+    structured = {'标题', '正文'} <= labels and bool(fields['标题'] and fields['正文'])
+    if not (edit or structured or has_prior and _FOLLOWUP.search(instruction)):
+        return None
     requested = {_number(m[1]) for m in _TARGET.finditer(instruction)}
     markers = _article_markers(body)
     if len(requested) > 1 or len(named) > 1 or None in requested | named:
@@ -459,7 +496,7 @@ def whole_draft(instruction, reply, body, previous_draft=None, *, context_articl
     prose = fields['正文']
     if not prose or source['标题'] and not fields['标题']:
         return None
-    followup = local or not edit
+    followup = local or not (edit or structured)
     if followup:
         if previous_draft['article'] != article or not _retains_prior_copy(fields, previous_draft['text'], instruction):
             return None
@@ -476,14 +513,17 @@ def whole_draft(instruction, reply, body, previous_draft=None, *, context_articl
         if not full and not fields['标题'] and not followup:
             return None
     heading = '建议稿' if article is None else f'第{article}篇 · 建议稿'
-    return dict(article=article, heading=heading, text=text)
+    draft = dict(article=article, heading=heading, text=text)
+    if appendix:
+        draft['appendix'] = appendix
+    return draft
 
 
 def _reply_fields(reply, instruction):
     fields = defaultdict(list)
     started = False
     pending = ''
-    for line in reply.splitlines():
+    for line in split_draft_materials(reply)[0].splitlines():
         clean = _reply_text(line)
         if not clean:
             continue

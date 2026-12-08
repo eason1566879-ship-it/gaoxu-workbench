@@ -114,7 +114,7 @@ function syncAnnotationBulk(toolbar,inputs){
  toolbar.querySelector('[data-selection-count]').textContent=`已选 ${selected} / 可选 ${inputs.length}`;
 }
 
-function annotationSuggestion(suggestion){
+function annotationSuggestion(suggestion,showCopy=true){
  const messages={
    create:'确认后将在这篇稿件末尾新增建议稿。',
    update:'确认后将更新飞书中已有的这份建议稿。',
@@ -122,90 +122,379 @@ function annotationSuggestion(suggestion){
    blocked:suggestion.reason||'当前无法确定写入位置，请核对飞书文档。'
  };
  const table=suggestion.table;
- const manuscript=table?`<dl class="sheet-draft-fields">${(table.fields||[]).map(([label,value])=>`<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`).join('')}</dl>
+ const manuscript=!showCopy?'':table?`<dl class="sheet-draft-fields">${(table.fields||[]).map(([label,value])=>`<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`).join('')}</dl>
    <div class="sheet-draft-scroll" tabindex="0" role="region" aria-label="完整分镜表"><table class="sheet-draft"><thead><tr>${table.headers.map(name=>`<th scope="col">${esc(name)}</th>`).join('')}</tr></thead>
    <tbody>${table.rows.map(row=>`<tr>${row.map(value=>`<td>${esc(value)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`:`<div class="suggestion-text">${esc(suggestion.text)}</div>`;
  return `<section data-suggestion-view>
    <p class="suggestion-status" role="status">${esc(suggestion.mode==='blocked'?messages.blocked:suggestion.notice||messages[suggestion.mode]||messages.blocked)}</p>
-   <article class="suggestion-manuscript${table?' sheet-manuscript':''}"><h3>${esc(suggestion.heading)}</h3>${manuscript}</article>
+   ${showCopy?`<article class="suggestion-manuscript${table?' sheet-manuscript':''}"><h3>${esc(suggestion.heading)}</h3>${manuscript}</article>`:''}
  </section>`;
 }
 
-function revisionManuscript(revision,sheet=false){
- const paragraphs=(revision.paragraphs||[]).map(paragraph=>{
+function revisionManuscript(revision,sheet=false,partial=false,showCopy=true){
+ const paragraphs=showCopy?(revision.paragraphs||[]).map(paragraph=>{
    const parts=paragraph.parts.map(({kind,text})=>{
      if(kind==='delete')return `<del>${esc(text)}</del>`;
-     if(kind==='insert')return `<ins>（${esc(text)}）</ins>`;
+     if(kind==='insert')return sheet?`<ins>（${esc(text)}）</ins>`:`<ins>${esc(text)}</ins>`;
      return esc(text);
    }).join('');
    const label=paragraph.label?`<small class="revision-paragraph-label">${esc(paragraph.label)}</small>`:'';
    return `<p>${label}${parts}</p>`;
- }).join('');
- return `<div class="revision-status"><strong>${revision.mode==='unchanged'?(sheet?'已写入这份修订版':'原文已是这份最终稿'):`有 ${Number(revision.count)} ${sheet?'处':'段'}修订`}</strong>
-   ${revision.mode==='ready'&&!sheet?'<span>新增用红字括起，删去的文字加删除线。</span>':''}</div>
+ }).join(''):'';
+ const status=revision.mode==='unchanged'?(sheet?'已写入这份修订版':partial?'局部修改已写回':'原文已是这份改稿'):
+   `有 ${Number(revision.count)} ${sheet?'处修订':partial?'处改动':'段改动'}`;
+ const hint=revision.writes_red?(partial?'替换后的文案会以红字写入原文。':'新增和替换后的文字会以红字写入原文。'):'确认后写回净稿。';
+ return `<div class="revision-status"><strong>${status}</strong>
+   ${!sheet&&revision.mode==='ready'&&!revision.format_only?`<span>${hint}可在飞书「历史记录 → 显示更改」核对增删。</span>`:''}</div>
    ${revision.notice?`<p class="revision-notice">${esc(revision.notice)}</p>`:''}
-   <article class="revision-manuscript" aria-label="飞书修订效果">${paragraphs}</article>`;
+   ${showCopy?`<article class="revision-manuscript" aria-label="${sheet?'飞书表格修订效果':'写回前的正文改动'}">${paragraphs}</article>`:''}`;
 }
 
-function sourceArticle(run){
- const previous=run?.snapshot?.suggestion_followup?.article;
- const instruction=run?.snapshot?.instruction||'';
- const targets=instruction.match(/第\s*[0-9一二三四五六七八九十两]+\s*篇/g)||[];
- if(targets.length===1&&!/[一二三四五六七八九十两\d](?:篇)?[和、至到~～-](?:第)?[一二三四五六七八九十两\d]/.test(instruction))return targets[0];
- return !targets.length&&Number.isInteger(previous)?`第${previous}篇`:'';
+function writebackCopy(data){
+ if(data.source_type!=='docx')return null;
+ const {editable_replacements:replacements,editable_text:text}=data.revision||{};
+ if(replacements?.length)return {field:'edited_replacements',values:replacements.map(item=>item.after),replacements};
+ const document=text??data.suggestion?.text;
+ if(typeof document==='string')return {field:'edited_text',values:[document]};
+ return null;
 }
 
-function showRevisionPreview(data,scriptId,runId,source,showSuggestion=false){
+const writebackDraftCache=new Map();
+
+function writebackDraftKey(scriptId,runId){
+ return 'workbench.writeback.draft.'+JSON.stringify([S?.data_path||'',scriptId,runId]);
+}
+
+function writebackDrafts(key){
+ if(!writebackDraftCache.has(key)){
+  let drafts;
+  try{drafts=JSON.parse(sessionStorage.getItem(key))}catch{}
+  writebackDraftCache.set(key,drafts||{});
+ }
+ return writebackDraftCache.get(key);
+}
+
+function writebackDraftScope(copy){
+ return JSON.stringify(copy.replacements?.map(item=>item.before)||[]);
+}
+
+function savedWritebackCopy(copy,drafts){
+ const saved=drafts[copy.field];
+ if(saved?.scope!==writebackDraftScope(copy)||!Array.isArray(saved.values)||
+  saved.values.length!==copy.values.length||!saved.values.every(value=>typeof value==='string'))return null;
+ const suffix='\n\n'+copy.appendix;
+ if(copy.appendix&&saved.values[0].endsWith(suffix)){
+  return {...saved,values:[saved.values[0].slice(0,-suffix.length).trimEnd()]};
+ }
+ return saved;
+}
+
+function saveWritebackCopy(key,copy,values){
+ const drafts=writebackDrafts(key);
+ delete drafts[copy.field];
+ if(copy.field==='edited_text')delete drafts.edited_suggestion_text;
+ if(values)drafts[copy.field]={scope:writebackDraftScope(copy),values};
+ try{
+  if(Object.keys(drafts).length)sessionStorage.setItem(key,JSON.stringify(drafts));
+  else sessionStorage.removeItem(key);
+ }catch{}
+}
+
+function readWritebackCopy(form){
+ return [...form.querySelectorAll('[data-write-copy]')].map(node=>node.innerText.replace(/\r\n?/g,'\n'));
+}
+
+function matchesWritebackCopy(value,parts){
+ return Array.isArray(parts)&&parts.filter(part=>part.kind!=='delete').map(part=>part.text).join('')===value;
+}
+
+function writebackInlineParts(copy,values,revision){
+ const parts=copy.replacements?revision?.editable_replacements?.map(item=>item.parts):[revision?.editable_parts];
+ if(!parts||!values.every((value,i)=>matchesWritebackCopy(value,parts[i])))return null;
+ return parts.some(list=>list.some(part=>['insert','delete'].includes(part.kind)&&part.text.trim()))?parts:null;
+}
+
+function writebackInlineMarkup(value,parts){
+ if(!matchesWritebackCopy(value,parts))return esc(value);
+ return parts.map(({kind,text})=>{
+  const safe=esc(text);
+  // Deleted text is visual only, so selecting the draft cannot copy it back into the manuscript.
+  if(kind==='delete')return `<del contenteditable="false" aria-hidden="true" data-deleted="${safe}"></del>`;
+  return kind==='insert'?`<ins>${safe}</ins>`:safe;
+ }).join('');
+}
+
+function writebackEditablePage(copy,aiValues,restored){
+ const paragraph=(text,label)=>`<div data-write-copy contenteditable="plaintext-only" role="textbox"
+  aria-label="${label}" aria-multiline="true" spellcheck="false">${esc(text)}</div>`;
+ const restore=i=>`<button type="button" class="btn ghost writeback-restore" data-writeback-restore
+  aria-label="${copy.replacements?`恢复第 ${i+1} 处 AI 文案`:'恢复 AI 文案'}"${copy.values[i]===aiValues[i]?' hidden':''}>恢复 AI 文案</button>`;
+ const help=`<div class="field-help writeback-copy-help"><span>可直接在文中改字。
+  <span role="status" data-writeback-draft-status>${restored?'已恢复暂存的修改。':''}</span></span>${copy.replacements?'':restore(0)}</div>`;
+ if(copy.replacements)return `${help}<section class="writeback-copy" aria-label="可以直接编辑的评论改文">${copy.replacements.map((item,i)=>`<article class="writeback-copy-card">
+  <div class="writeback-copy-meta"><strong>第 ${i+1} 处改文</strong>${item.comments?.length?`<span>${esc(item.comments.join(' · '))}</span>`:''}${restore(i)}
+  <details><summary>查看对应原句</summary><p>${esc(item.before)}</p></details></div>
+  ${paragraph(copy.values[i],`第 ${i+1} 处评论改文`)}</article>`).join('')}</section>`;
+ return `${help}<article class="writeback-copy writeback-copy-document" aria-label="可以直接编辑的成稿">${paragraph(copy.values[0],'成稿正文')}</article>`;
+}
+
+function writebackManualEditor(data, edits){
+ if(data.source_type!=='docx')return '';
+ const manualRows=(edits.manual_pairs||[{before:'',after:''}]).map(pair=>`<div class="writeback-edit-row">
+  <label>飞书当前原句<textarea class="field" data-write-before maxlength="4000" rows="2">${esc(pair.before)}</textarea></label>
+  <label>替换为<textarea class="field" data-write-after maxlength="4000" rows="2">${esc(pair.after)}</textarea></label></div>`).join('');
+ return `<details class="writeback-editor" ${data.manual_revision&&data.revision?.mode==='blocked'?'open':''}><summary>手动指定飞书原句</summary>
+  <p class="field-help">复制飞书当前要改的原句，再填替换文案。预览会核对文字位置和飞书版本。</p>
+  <div>${manualRows}</div><button class="btn" type="button" data-write-repreview="manual">预览这处替换</button>
+  </details>`;
+}
+
+async function requestWritebackPreview(form,scriptId,runId,source,edits){
+ const errorBox=form.querySelector('[data-write-error]');
+ const controls=[...form.querySelectorAll('button:not(:disabled),textarea:not(:disabled)')];
+ const editors=[...form.querySelectorAll('[data-write-copy]')];
+ controls.forEach(control=>control.disabled=true);
+ editors.forEach(editor=>editor.contentEditable='false');
+ form.setAttribute('aria-busy','true');
+ errorBox.textContent='';
+ try{
+  const result=await api('/api/review/annotation-preview',{script_id:scriptId,run_id:runId,...edits});
+  if(form.isConnected&&detail?.id===scriptId)showRevisionPreview(result,scriptId,runId,source,false,edits);
+ }catch(error){
+  if(form.isConnected)errorBox.textContent=error.message;
+ }finally{
+  if(form.isConnected){
+   controls.forEach(control=>control.disabled=false);
+   editors.forEach(editor=>editor.contentEditable='plaintext-only');
+   form.removeAttribute('aria-busy');
+  }
+ }
+}
+
+function writebackView(data,showSuggestion=false,edits={},showCopy=true){
  const {revision,suggestion}=data;
  const sheet=data.source_type==='sheet';
  const marked=revision&&['ready','unchanged'].includes(revision.mode)&&!showSuggestion;
  const clean=showSuggestion&&!!suggestion;
- const run=detail.runs.find(r=>r.id===runId);
  const blocked=revision?.mode==='blocked'?revision.reason:'';
  const reason=blocked?`<p class="revision-notice" role="status">${esc(blocked)}</p>`:'';
- const article=sourceArticle(run);
- const finalize=`<button type="button" class="btn primary" data-action="review-finalize" data-id="${esc(runId)}" data-article="${esc(article)}">整理最终稿</button>`;
  let content='',action='',payload=null;
- if(marked){
-   content=revisionManuscript(revision,sheet);
+ if(marked&&!sheet&&revision.writes_clean!==true){
+   content='<p class="revision-notice" role="status">当前后台还未加载净稿写回更新。请重启工作台后重新预览。</p>';
+ }else if(marked){
+   content=revisionManuscript(revision,sheet,data.selected_comments,showCopy);
    if(revision.mode==='ready'&&revision.plan_id){
-     action=sheet?'在原表标出修订':'确认修订飞书原文';
-     payload={write_mode:'revision',plan_id:revision.plan_id};
+     if(revision.format_only)action='确认标红已写回的文字';
+     else action=sheet?'在原表标出修订':data.selected_comments?`确认写回 ${Number(revision.count)} 处修改`:'确认将净稿写回原文';
+     payload={write_mode:'revision',plan_id:revision.plan_id,...edits};
    }
  }else if(clean){
-   content=annotationSuggestion(suggestion);
+   content=annotationSuggestion(suggestion,showCopy);
    if(['create','update'].includes(suggestion.mode)){
      action=sheet?'将完整建议版写入原表':suggestion.mode==='create'?'确认添加建议稿':'确认更新建议稿';
-     payload=suggestion.plan_id?{write_mode:'suggestion',plan_id:suggestion.plan_id}:{write_mode:'suggestion'};
+     payload={write_mode:'suggestion',...(suggestion.plan_id?{plan_id:suggestion.plan_id}:{}),...edits};
    }
  }else if(blocked||suggestion){
-   content=`<section class="revision-next"><strong>暂时无法在原文中标出改动</strong>
-     ${reason||'<p>这份改稿尚未能与飞书原文逐段对应。</p>'}</section>`;
+   content=`<section class="revision-next"><strong>${sheet?'暂时无法在原文中标出改动':'暂时无法写回原文'}</strong>
+     ${reason||'<p>这份改稿尚未能与飞书原文逐段对应。</p>'}${blocked&&!sheet&&!writebackCopy(data)?'<p>可以在下方指定飞书当前原句，预览新改法。</p>':''}</section>`;
  }else{
-   content=reason+`<section class="revision-next"><p>${esc(data.reason||'先把对话里的修改整理成最终稿，再预览飞书原文的修订。')}</p>${finalize}</section>`;
+   content=`<section class="revision-next"><p>${esc(data.reason||'这条回复暂无可直接写回的正文。可从有完整改稿的回复打开预览，也可手动指定要替换的原句。')}</p></section>`;
  }
  const selected=clean?suggestion:revision;
  if(sheet&&selected?.mode==='unchanged'&&selected.url)content=`<p><a href="${esc(selected.url)}" target="_blank" rel="noreferrer">打开原工作表 ↗</a></p>`+content;
- const more=[];
- const picker=suggestion?`<div class="writeback-picker" role="group" aria-label="写回方式">
-   <button type="button" data-revision-preview aria-pressed="${!clean}">修订版</button>
+ return {content,action,payload};
+}
+
+function writebackPicker(data,clean){
+ return data.suggestion?`<div class="writeback-picker" role="group" aria-label="写回方式">
+   <button type="button" data-revision-preview aria-pressed="${!clean}">${data.source_type==='sheet'?'修订版':'净稿写回原文'}</button>
    <button type="button" data-clean-preview aria-pressed="${clean}">完整建议版</button>
  </div>`:'';
- if(!sheet&&(data.rows?.length||data.paragraphs?.length))more.push(`<button type="button" class="btn ghost" data-action="annotation-manual" data-id="${esc(runId)}">手动标注与历史记录</button>`);
- const moreMenu=more.length?`<details class="revision-options"><summary>更多方式</summary>${more.join('')}</details>`:'';
- showModal('写回飞书',`${picker}<div class="annotation-mode-bar"><span>飞书${sheet?'表格':'文档'} · ${source}${data.generated_version?' · 改稿 V'+esc(data.generated_version):''}</span></div>
-   ${content}${moreMenu}<div role="alert" data-write-error></div>`,action,true,'annotation-confirm');
+}
+
+function writebackSource(data,source){
+ return `<div class="annotation-mode-bar"><span>飞书${data.source_type==='sheet'?'表格':'文档'} · ${source}${data.generated_version?' · 改稿 V'+esc(data.generated_version):''}</span></div>`;
+}
+
+function writebackMore(data,runId){
+ return data.source_type!=='sheet'&&(data.rows?.length||data.paragraphs?.length)?
+  `<details class="revision-options"><summary>更多方式</summary><button type="button" class="btn ghost" data-action="annotation-manual" data-id="${esc(runId)}">手动标注与历史记录</button></details>`:'';
+}
+
+function writebackSuccess(data,payload,result){
+ if(data.revision?.format_only)return '写回的文案已在飞书标红。';
+ if(data.selected_comments)return result.written?'局部修改已写回飞书。':'本轮局部修改已写回飞书。';
+ if(data.source_type==='sheet')return payload.write_mode==='suggestion'?'完整建议版已写入飞书工作表。':'修订版已写入飞书工作表。';
+ if(payload.write_mode==='revision')return result.written?'净稿已写回飞书原文。':'飞书原文已是这份改稿。';
+ return result.written?'建议稿已写回飞书。':'飞书中已是这份建议稿。';
+}
+
+function showRevisionPreview(data,scriptId,runId,source,clean=false,edits={}){
+ const {content,action,payload}=writebackView(data,clean,edits);
+ showModal('写回飞书',`${Object.keys(edits).length?'':writebackPicker(data,clean)}${writebackSource(data,source)}
+   ${content}${!clean?writebackManualEditor(data,edits):''}${writebackMore(data,runId)}<div role="alert" data-write-error></div>`,action,true,'annotation-confirm');
+ if(edits.manual_pairs)modalDirty=true;
  const form=$('#modal-form');
- form.querySelector('[data-clean-preview]')?.addEventListener('click',()=>showRevisionPreview(data,scriptId,runId,source,true));
- form.querySelector('[data-revision-preview]')?.addEventListener('click',()=>showRevisionPreview(data,scriptId,runId,source));
+ const switchMode=cleanMode=>{
+  if(typeof modalDirty!=='undefined'&&modalDirty&&!confirm('切换写回方式会丢弃这里尚未写回的文字，继续切换？'))return;
+  showRevisionPreview(data,scriptId,runId,source,cleanMode);
+ };
+ form.querySelector('[data-clean-preview]')?.addEventListener('click',()=>switchMode(true));
+ form.querySelector('[data-revision-preview]')?.addEventListener('click',()=>switchMode(false));
+ for(const control of data.source_type==='docx'&&!clean?form.querySelectorAll('[data-write-repreview]'):[]){
+  control.addEventListener('click',()=>{
+   const fields=control.closest('.writeback-editor');
+   const changes={manual_pairs:[...fields.querySelectorAll('.writeback-edit-row')].map(row=>({
+     before:row.querySelector('[data-write-before]').value,after:row.querySelector('[data-write-after]').value
+   }))};
+   void requestWritebackPreview(form,scriptId,runId,source,changes);
+  });
+ }
  if(payload){
-   const message=result=>sheet?(clean?'完整建议版已写入飞书工作表。':'修订版已写入飞书工作表。'):payload.write_mode==='revision'?(result.written?'修订已写回飞书原文。':'飞书原文已是这版修订。'):
-     (result.written?'建议稿已写回飞书。':'飞书中已是这份建议稿。');
-   bindAnnotationWrite(form,data,scriptId,runId,()=>payload,message);
+   const submit=form.querySelector('[type=submit]');
+   if(data.source_type==='docx'&&!clean)form.addEventListener('input',event=>{
+    if(!event.target.closest('.writeback-editor'))return;
+    submit.disabled=true;
+    form.querySelector('[data-write-error]').textContent='文字已编辑，请重新预览后确认写回。';
+   });
+   bindAnnotationWrite(form,data,scriptId,runId,()=>payload,result=>writebackSuccess(data,payload,result),undefined,
+    Object.keys(edits).length?()=>requestWritebackPreview(form,scriptId,runId,source,edits):null);
  }
 }
 
-function bindAnnotationWrite(form,data,scriptId,runId,selection,success,update=()=>{}){
+function showEditableWriteback(data,scriptId,runId,source,copy){
+ const appendix=data.revision?.suggestion_appendix||'';
+ copy={...copy,appendix};
+ const key=writebackDraftKey(scriptId,runId);
+ const drafts=writebackDrafts(key);
+ const latest=Object.keys(drafts).reverse().find(field=>field===copy.field||
+  (copy.field==='edited_text'&&field==='edited_suggestion_text'));
+ const saved=latest?savedWritebackCopy({...copy,field:latest},drafts):null;
+ if(saved)saveWritebackCopy(key,copy,saved.values);
+ const same=(left,right)=>left.every((value,i)=>value===right[i]);
+ let values=saved?.values||copy.values, clean=false;
+ let verified={data,values:copy.values,edits:{}};
+ let pending=false,error='',timer,sequence=0;
+ const needsPreview=()=>!same(values,verified.values);
+ const suggestionText=value=>{
+  const original=data.suggestion?.text||'';
+  const start=original.indexOf(copy.values[0]);
+  const prefix=start>0?original.slice(0,start):'';
+  return prefix+value+(appendix?'\n\n'+appendix:'');
+ };
+ showModal('写回飞书',`${writebackPicker(data,false)}${writebackSource(data,source)}
+  <div class="writeback-view-tools"><span class="field-help" role="status" data-writeback-check></span>
+   <button type="button" class="btn ghost" data-writeback-retry hidden>重新核对</button></div>
+  <div data-writeback-display></div>
+  ${writebackEditablePage({...copy,values},copy.values,!!saved)}
+  ${appendix?`<aside class="writeback-copy" data-writeback-appendix hidden aria-label="编辑建议"><div class="suggestion-text">${esc(appendix)}</div></aside>`:''}
+  ${writebackMore(data,runId)}<div role="alert" data-write-error></div>`,'确认写回飞书',true,'annotation-confirm');
+ const form=$('#modal-form');
+ const display=form.querySelector('[data-writeback-display]'),retry=form.querySelector('[data-writeback-retry]');
+ const status=form.querySelector('[data-writeback-check]'),submit=form.querySelector('[type=submit]');
+ const fields=[...form.querySelectorAll('[data-write-copy]')];
+ const restores=[...form.querySelectorAll('[data-writeback-restore]')];
+ const draftStatus=form.querySelector('[data-writeback-draft-status]');
+ const originalButton=form.querySelector('[data-revision-preview]');
+ const suggestionButton=form.querySelector('[data-clean-preview]');
+ const appendixView=form.querySelector('[data-writeback-appendix]');
+ const active=()=>form.isConnected&&detail?.id===scriptId;
+ const marksCurrent=()=>!clean&&same(values,verified.values);
+
+ const decorate=(parts=marksCurrent()?writebackInlineParts(copy,values,verified.data.revision):null)=>{
+  fields.forEach((field,i)=>{
+   if(field===document.activeElement)return;
+   const markup=writebackInlineMarkup(values[i],parts?.[i]);
+   if(markup!==field.innerHTML)field.innerHTML=markup;
+  });
+ };
+
+ const paint=()=>{
+  const current=verified.data;
+  const parts=marksCurrent()?writebackInlineParts(copy,values,current.revision):null;
+  const showPlan=marksCurrent()&&!parts&&current.revision?.mode==='ready'&&!!current.revision.paragraphs?.length;
+  const {content,action,payload}=writebackView(current,clean,verified.edits,showPlan);
+  const waiting=pending||needsPreview()||!!error;
+  originalButton?.setAttribute('aria-pressed',String(!clean));
+  suggestionButton?.setAttribute('aria-pressed',String(clean));
+  if(appendixView)appendixView.hidden=!clean;
+  status.textContent=pending?'正在核对最新改动…':error;
+  retry.hidden=!error;
+  display.innerHTML=content;
+  decorate(parts);
+  submit.textContent=action||'确认写回飞书';
+  submit.disabled=waiting||!payload;
+  submit.hidden=!waiting&&!payload;
+  form.onsubmit=event=>{event.preventDefault();event.stopPropagation()};
+  if(!waiting&&payload){
+   const submitted=verified.values;
+   bindAnnotationWrite(form,current,scriptId,runId,()=>payload,result=>writebackSuccess(current,payload,result),undefined,
+    ()=>schedulePreview(true),()=>{
+     const currentDraft=savedWritebackCopy(copy,writebackDrafts(key));
+     if(currentDraft&&same(currentDraft.values,submitted))saveWritebackCopy(key,copy,null);
+    });
+  }
+ };
+
+ function schedulePreview(force=false){
+  clearTimeout(timer);
+  const stamp=++sequence;
+  error='';
+  form.querySelector('[data-write-error]').textContent='';
+  pending=force||needsPreview();
+  paint();
+  if(!pending)return;
+  const requested=values;
+  const edits=copy.replacements?{edited_replacements:requested}:
+   {edited_text:requested[0],...(data.suggestion?{edited_suggestion_text:suggestionText(requested[0])}:{})};
+  timer=setTimeout(async()=>{
+   if(!active()||stamp!==sequence)return;
+   try{
+    const result=await api('/api/review/annotation-preview',{script_id:scriptId,run_id:runId,...edits});
+    if(!active()||stamp!==sequence)return;
+    verified={data:result,values:requested,edits};
+   }catch(failure){
+    if(!active()||stamp!==sequence)return;
+    error=failure.message;
+   }
+   pending=false;
+   paint();
+  },force?0:350);
+ }
+
+ const switchMode=suggestion=>{
+  clean=suggestion;
+  paint();
+ };
+ originalButton?.addEventListener('click',()=>switchMode(false));
+ suggestionButton?.addEventListener('click',()=>switchMode(true));
+ retry.addEventListener('click',()=>schedulePreview(true));
+ const syncDraft=(restored=false)=>{
+  values=readWritebackCopy(form);
+  const changed=!same(values,copy.values);
+  saveWritebackCopy(key,copy,changed?values:null);
+  restores.forEach((button,i)=>button.hidden=values[i]===copy.values[i]);
+  const message=restored?(changed?'已恢复 AI 文案，其余修改已暂存。':'已恢复 AI 文案。'):(changed?'修改已暂存。':'');
+  if(draftStatus.textContent!==message)draftStatus.textContent=message;
+  schedulePreview();
+ };
+ restores.forEach((button,i)=>button.addEventListener('click',()=>{
+  fields[i].textContent=copy.values[i];
+  fields[i].focus({preventScroll:true});
+  syncDraft(true);
+ }));
+ form.addEventListener('input',event=>{
+  if(!event.target.matches('[data-write-copy]'))return;
+  syncDraft();
+  event.stopPropagation();
+ });
+ form.addEventListener('focusout',event=>{
+  if(event.target.matches('[data-write-copy]'))queueMicrotask(()=>{if(active())decorate()});
+ });
+ schedulePreview();
+}
+
+function bindAnnotationWrite(form,data,scriptId,runId,selection,success,update=()=>{},retry=null,onWritten=()=>{}){
  const submit=form.querySelector('[type=submit]');
  form.onsubmit=async e=>{
    e.preventDefault();e.stopPropagation();
@@ -217,21 +506,46 @@ function bindAnnotationWrite(form,data,scriptId,runId,selection,success,update=(
      errorBox.innerHTML=`<p>首次写回需要飞书${type}编辑权限，授权后可继续确认。</p>`+button('授权飞书'+type+'编辑','annotation-auth','primary',sheet?'data-scope="sheet"':'');
      return;
    }
-   const content=selection();
+   const content=selection(),baseVersion=detail.current_version_id;
    const controls=Array.from(form.querySelectorAll('input:not(:disabled),select:not(:disabled),textarea:not(:disabled),button:not(:disabled)'));
+   const editors=form.querySelectorAll('[data-write-copy]');
    controls.forEach(el=>el.disabled=true);form.setAttribute('aria-busy','true');errorBox.textContent='';
+   editors.forEach(editor=>editor.contentEditable='false');
    try{
      const result=await api('/api/review/annotation-write',{script_id:scriptId,run_id:runId,revision_id:data.revision_id,confirmed:true,...content});
+     onWritten();
      if(!form.isConnected||detail?.id!==scriptId)return;
-     closeModal(true);toast(success(result));
+     let syncMessage='',oldComments=null;
+     if(data.source_type==='docx'&&content.write_mode==='revision'&&result.written){
+       const context=workflowData().context,selected=feishuCommentSelections.get(scriptId);
+       if(selected?.readId&&selected.readId===context?.source_read_id){
+         oldComments=(context.source_comments||[]).filter(comment=>selected.ids.has(comment.external_id));
+         if(oldComments.length!==selected.ids.size)oldComments=null;
+       }
+       errorBox.textContent='已写回飞书，正在同步本地稿件…';
+       try{
+         const synced=await api('/api/review/refresh',{script_id:scriptId,base_version_id:baseVersion});
+         syncMessage=synced.needs_adoption?' 本地有独立修改，可从「从飞书更新」进入对照。':
+           synced.read?.comments_error?' 正文已同步，评论暂未更新。':' 本地已同步，可继续在这版上修改。';
+         if(synced.needs_adoption)oldComments=null;
+       }catch{
+         oldComments=null;
+         syncMessage=' 飞书已保存，本地暂未同步。可稍后点「从飞书更新」。';
+       }
+     }
+     if(!form.isConnected||detail?.id!==scriptId)return;
+     closeModal(true);toast(success(result)+syncMessage);
      if(sheet&&result.url)showModal('已写入飞书',`<p><a href="${esc(result.url)}" target="_blank" rel="noreferrer">打开${esc(result.title||'工作表')} ↗</a></p>`,'');
      await refresh();await render();
+     if(oldComments?.length&&detail?.id===scriptId)restoreUnchangedFeishuSelection(oldComments);
    }catch(err){
      const authorize=data.identity==='user'&&S.feishu?.[scope]==null&&/权限|授权/.test(err.message)
        ?button('授权飞书'+type+'编辑','annotation-auth','ghost',sheet?'data-scope="sheet"':''):'';
-     errorBox.innerHTML=`<p class="form-error">${esc(err.message)}</p>${authorize}${button('重新预览','annotation-open','ghost',`data-id="${esc(runId)}"`)}`;
+     errorBox.innerHTML=`<p class="form-error">${esc(err.message)}</p>${authorize}${button('重新预览',retry?'annotation-retry-edited':'annotation-open','ghost',`data-id="${esc(runId)}"`)}`;
+     if(retry)errorBox.querySelector('[data-action="annotation-retry-edited"]')?.addEventListener('click',retry);
    }finally{
-     form.removeAttribute('aria-busy');controls.forEach(el=>el.disabled=false);update();
+     form.removeAttribute('aria-busy');controls.forEach(el=>el.disabled=false);
+     editors.forEach(editor=>editor.contentEditable='plaintext-only');update();
    }
  };
 }
@@ -246,7 +560,9 @@ async function openAnnotations(runId,manual=false){
    if(!loading.isConnected||detail?.id!==scriptId)return;
    const source=`<a href="${esc(data.url)}" target="_blank" rel="noreferrer">${esc(data.title||'查看飞书原文')} ↗</a>`;
    if(!manual){
-     showRevisionPreview(data,scriptId,runId,source);
+     const copy=writebackCopy(data);
+     if(copy)showEditableWriteback(data,scriptId,runId,source,copy);
+     else showRevisionPreview(data,scriptId,runId,source);
      return;
    }
    const paragraphs=data.paragraphs||[];
